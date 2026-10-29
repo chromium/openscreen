@@ -331,34 +331,6 @@ message RendererClientOnVideoConfigChange {
   optional VideoDecoderConfig video_decoder_config = 1;
 }
 
-message RemotingError {
-  enum ErrorType {
-    // Proto version of Chrome's media::PipelineStatus.
-    kMediaPipelineNetwork = 1;
-    kMediaPipelineDecode = 2;
-    kMediaPipelineAbort = 3;
-    kMediaPipelineInitializationFailed = 4;
-    kMediaPipelineCouldNotRender = 5;
-    kMediaPipelineRead = 6;
-    kMediaPipelineInvalidState = 7;
-    kMediaPipelineExternalRendererFailed = 8;
-    kMediaPipelineHardwareContextReset = 9;
-    kMediaPipelineDisconnected = 10;
-    kMediaPipelineDemuxerCouldNotOpen = 11;
-    kMediaPipelineDemuxerCouldNotParse = 12;
-    kMediaPipelineDemuxerNoSupportedStreams = 13;
-    kMediaPipelineDemuxerDetectedHls = 14;
-    kMediaPipelineDecoderNotSupported = 15;
-    kMediaPipelineChunkDemuxerAppendFailed = 16;
-    kMediaPipelineChunkDemuxerEosStatusDecode = 17;
-    kMediaPipelineChunkDemuxerEosStatusNetwork = 18;
-    kMediaPipelineAudioRenderer = 19;
-  }
-
-  optional ErrorType error_type = 1;
-  optional string description = 2;
-}
-
 message DemuxerStreamReadUntil {
   optional int32 callback_handle = 1;
   optional uint32 count = 2;
@@ -387,7 +359,8 @@ message DemuxerStreamReadUntilCallback {
 
 message RpcMessage {
   enum RpcProc {
-    reserved 3, 4, 1005, 2007, 2008, 4000 to 5003;
+    reserved 3, 4, 6, 1005, 2007, 2008, 4000 to 5003;
+    reserved "RPC_ONREMOTINGERROR";
 
     // NOTE: Since ContentDecryptionModule is also deprecated, do not add new
     // enum values that begin with "RPC_CDM_".
@@ -421,14 +394,6 @@ message RpcMessage {
 
     // Value is populated in integer_value().
     RPC_ACQUIRE_RENDERER_DONE = 2;
-
-    // *******************
-    // Remoting Error Reporting
-    //
-    // Sent from the SINK to the SOURCE.
-
-    // Value is populated in remoting_error_rpc().
-    RPC_ONREMOTINGERROR = 6;
 
     // *******************
     // Renderer Control
@@ -542,7 +507,7 @@ message RpcMessage {
 
   oneof rpc_oneof {
     // NOTE: reserved keyword is not supported by oneof.
-    // reserved 102, 500 to 506, 600 to 603
+    // reserved 99, 102, 500 to 506, 600 to 603
 
     // For simple RPC which only passes one parameters can use the following
     // various data type variables without using specific proto data structure.
@@ -571,9 +536,6 @@ message RpcMessage {
     // string only:
     // RPC_CDMC_ONSESSIONCLOSED
     string string_value = 7;
-
-    // RPC_ONREMOTINGERROR
-    RemotingError remoting_error_rpc = 99;
 
     // RPC_R_INITIALIZE
     RendererInitialize renderer_initialize_rpc = 100;
