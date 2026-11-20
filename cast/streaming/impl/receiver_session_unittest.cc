@@ -10,10 +10,19 @@
 #include <string>
 #include <utility>
 
+#include "cast/streaming/capture_configs.h"
+#include "cast/streaming/impl/frame_crypto.h"
 #include "cast/streaming/impl/message_constants.h"
+#include "cast/streaming/impl/rtcp_session.h"
+#include "cast/streaming/impl/rtp_packetizer.h"
+#include "cast/streaming/impl/sender_report_builder.h"
 #include "cast/streaming/input.pb.h"
+#include "cast/streaming/public/constants.h"
 #include "cast/streaming/public/data_channel.h"
+#include "cast/streaming/public/encoded_frame.h"
 #include "cast/streaming/public/receiver.h"
+#include "cast/streaming/public/sender.h"
+#include "cast/streaming/public/sender_session.h"
 #include "cast/streaming/testing/mock_environment.h"
 #include "cast/streaming/testing/simple_message_port.h"
 #include "gmock/gmock.h"
@@ -625,6 +634,15 @@ class ReceiverSessionTest : public ::testing::Test {
     ASSERT_EQ(1u, messages.size());
 
     ExpectIsErrorAnswer(messages[0]);
+  }
+
+  void DeliverUdpPacketFromSender(
+      ByteView payload,
+      const IPEndpoint& sender_endpoint = IPEndpoint{{127, 0, 0, 1}, 54321}) {
+    UdpPacket packet(payload.begin(), payload.end());
+    packet.set_source(sender_endpoint);
+    static_cast<UdpSocket::Client*>(environment_.get())
+        ->OnRead(nullptr, std::move(packet));
   }
 
   StrictMock<FakeClient> client_;
@@ -2073,6 +2091,476 @@ TEST_F(ReceiverSessionTest, AnswerOmitsDataTransportWhenNotOffered) {
   EXPECT_CALL(client_,
               OnReceiversDestroying(session_.get(),
                                     ReceiverSession::Client::kEndOfSession));
+}
+
+TEST_F(ReceiverSessionTest, TimesOutWhenNoMediaPacketsArrive) {
+  EXPECT_CALL(client_, OnNegotiated(session_.get(), _));
+  message_port_->ReceiveMessage(kValidOfferMessage);
+
+  // One millisecond short of the 15-second inactivity timeout, the session
+  // remains active.
+  clock_.Advance(kDefaultSessionInactivityTimeout -
+                 std::chrono::milliseconds(1));
+
+  InSequence s;
+  EXPECT_CALL(client_,
+              OnReceiversDestroying(session_.get(),
+                                    ReceiverSession::Client::kEndOfSession));
+  EXPECT_CALL(client_,
+              OnError(session_.get(),
+                      CodeEquals(Error::Code::kSessionInactivityTimeout)));
+  clock_.Advance(std::chrono::milliseconds(1));
+}
+
+TEST_F(ReceiverSessionTest, RtcpSenderReportsKeepStaticScreenSessionAlive) {
+  Ssrc audio_sender_ssrc = 0;
+  Ssrc audio_receiver_ssrc = 0;
+  EXPECT_CALL(client_, OnNegotiated(session_.get(), _))
+      .WillOnce(
+          [&](const ReceiverSession*, ReceiverSession::ConfiguredReceivers cr) {
+            ASSERT_TRUE(cr.audio_receiver);
+            audio_sender_ssrc = cr.audio_receiver->config().sender_ssrc;
+            audio_receiver_ssrc = cr.audio_receiver->config().receiver_ssrc;
+          });
+  message_port_->ReceiveMessage(kValidOfferMessage);
+
+  RtcpSession rtcp_session(audio_sender_ssrc, audio_receiver_ssrc,
+                           clock_.now());
+  SenderReportBuilder report_builder(rtcp_session);
+  uint8_t buffer[SenderReportBuilder::kRequiredBufferSize];
+
+  // Simulate 25 seconds of a static screen where zero RTP frames arrive, and
+  // only periodic RTCP Sender Reports arrive every 5 seconds.
+  for (int i = 0; i < 5; ++i) {
+    clock_.Advance(std::chrono::seconds(5));
+    RtcpSenderReport report;
+    report.reference_time = clock_.now();
+    report.rtp_timestamp = RtpTimeTicks() + RtpTimeDelta::FromTicks(i * 48000);
+    const auto [packet, report_id] = report_builder.BuildPacket(report, buffer);
+    DeliverUdpPacketFromSender(packet);
+  }
+
+  // Malformed packets must not extend the inactivity deadline.
+  clock_.Advance(std::chrono::seconds(5));
+  const uint8_t malformed_packet[] = {
+      0x80,
+      200,
+      0x00,
+      0x01,
+      static_cast<uint8_t>(audio_sender_ssrc >> 24),
+      static_cast<uint8_t>(audio_sender_ssrc >> 16),
+      static_cast<uint8_t>(audio_sender_ssrc >> 8),
+      static_cast<uint8_t>(audio_sender_ssrc)};
+  DeliverUdpPacketFromSender(malformed_packet);
+
+  InSequence s;
+  EXPECT_CALL(client_,
+              OnReceiversDestroying(session_.get(),
+                                    ReceiverSession::Client::kEndOfSession));
+  EXPECT_CALL(client_,
+              OnError(session_.get(),
+                      CodeEquals(Error::Code::kSessionInactivityTimeout)));
+  clock_.Advance(kDefaultSessionInactivityTimeout - std::chrono::seconds(5));
+}
+
+TEST_F(ReceiverSessionTest, RtpPacketsKeepSessionAlive) {
+  std::optional<SessionConfig> audio_config;
+  EXPECT_CALL(client_, OnNegotiated(session_.get(), _))
+      .WillOnce(
+          [&](const ReceiverSession*, ReceiverSession::ConfiguredReceivers cr) {
+            ASSERT_TRUE(cr.audio_receiver);
+            audio_config.emplace(cr.audio_receiver->config());
+          });
+  message_port_->ReceiveMessage(kValidOfferMessage);
+  ASSERT_TRUE(audio_config.has_value());
+
+  FrameCrypto crypto(audio_config->aes_secret_key, audio_config->aes_iv_mask);
+  RtpPacketizer packetizer(RtpPayloadType::kAudioOpus,
+                           audio_config->sender_ssrc,
+                           kRequiredNetworkPacketSize);
+  uint8_t buffer[kRequiredNetworkPacketSize];
+  static const uint8_t kPayload[] = {1, 2, 3, 4};
+
+  // Deliver valid RTP packets every 5 seconds for 25 seconds without any RTCP
+  // Sender Reports, exercising ReceiverImpl::OnReceivedRtpPacket().
+  for (int i = 0; i < 5; ++i) {
+    clock_.Advance(std::chrono::seconds(5));
+    const FrameId frame_id = FrameId::first() + i;
+    EncodedFrame encoded(EncodedFrame::Dependency::kKeyFrame, frame_id,
+                         frame_id,
+                         RtpTimeTicks() + RtpTimeDelta::FromTicks(i * 480),
+                         clock_.now(), std::chrono::milliseconds(0), kPayload);
+    EncryptedFrame encrypted;
+    crypto.Encrypt(encoded, encrypted);
+    const ByteBuffer packet =
+        packetizer.GeneratePacket(encrypted, FramePacketId{0}, buffer);
+    DeliverUdpPacketFromSender(packet);
+  }
+
+  InSequence s;
+  EXPECT_CALL(client_,
+              OnReceiversDestroying(session_.get(),
+                                    ReceiverSession::Client::kEndOfSession));
+  EXPECT_CALL(client_,
+              OnError(session_.get(),
+                      CodeEquals(Error::Code::kSessionInactivityTimeout)));
+  clock_.Advance(kDefaultSessionInactivityTimeout);
+}
+
+TEST_F(ReceiverSessionTest, RenegotiationResetsInactivityTimeout) {
+  EXPECT_CALL(client_, OnNegotiated(session_.get(), _));
+  message_port_->ReceiveMessage(kValidOfferMessage);
+
+  clock_.Advance(std::chrono::seconds(10));
+
+  // Renegotiating starts a fresh 15-second inactivity window.
+  EXPECT_CALL(client_,
+              OnReceiversDestroying(session_.get(),
+                                    ReceiverSession::Client::kRenegotiated));
+  EXPECT_CALL(client_, OnNegotiated(session_.get(), _));
+  message_port_->ReceiveMessage(kValidOfferMessage);
+
+  clock_.Advance(std::chrono::seconds(10));
+
+  InSequence s;
+  EXPECT_CALL(client_,
+              OnReceiversDestroying(session_.get(),
+                                    ReceiverSession::Client::kEndOfSession));
+  EXPECT_CALL(client_,
+              OnError(session_.get(),
+                      CodeEquals(Error::Code::kSessionInactivityTimeout)));
+  clock_.Advance(kDefaultSessionInactivityTimeout - std::chrono::seconds(10));
+}
+
+TEST_F(ReceiverSessionTest,
+       IgnoresLateOfferAndDropsDataSessionAfterInactivityTimeout) {
+  WeakPtr<FakeWebTransportServer> server;
+  SetUpWithConstraints(
+      MakeDataChannelConstraints(MakeFakeServerCallback(&server)));
+
+  EXPECT_CALL(client_, OnNegotiated(session_.get(), _));
+  message_port_->ReceiveMessage(kValidOfferMessageWithDataChannel);
+  ASSERT_TRUE(server);
+
+  auto data_transport = std::make_unique<FakeWebTransportSession>();
+  WeakPtr<FakeWebTransportSession> weak_session = data_transport->GetWeakPtr();
+  server->AcceptSession(std::move(data_transport));
+  ASSERT_TRUE(weak_session);
+
+  std::unique_ptr<DataChannel> channel;
+  auto incoming_stream = std::make_unique<FakeWebTransportStream>();
+  incoming_stream->BufferIncomingBytes({1, 0, 5, 'l', 'a', 'b', 'e', 'l'});
+  EXPECT_CALL(client_, OnNewDataChannel(session_.get(), _))
+      .WillOnce([&](const ReceiverSession*, std::unique_ptr<DataChannel> ch) {
+        channel = std::move(ch);
+      });
+  weak_session->AddIncomingStream(std::move(incoming_stream));
+  ASSERT_NE(channel, nullptr);
+  EXPECT_EQ(DataChannel::State::kOpen, channel->state());
+
+  // Session inactivity timeout drops the data session without emitting
+  // OnDataSessionClosed(), and transitions open channels to kClosed.
+  EXPECT_CALL(client_, OnDataSessionClosed(_, _)).Times(0);
+
+  InSequence s;
+  EXPECT_CALL(client_,
+              OnReceiversDestroying(session_.get(),
+                                    ReceiverSession::Client::kEndOfSession));
+  EXPECT_CALL(client_,
+              OnError(session_.get(),
+                      CodeEquals(Error::Code::kSessionInactivityTimeout)));
+  clock_.Advance(kDefaultSessionInactivityTimeout);
+  task_runner_.RunTasksUntilIdle();
+  EXPECT_FALSE(server);
+  EXPECT_EQ(DataChannel::State::kClosed, channel->state());
+
+  // Once kEndOfSession has been signaled, late OFFERs must not trigger a new
+  // OnNegotiated() call, while messenger cleanup calls remain safe.
+  message_port_->clear();
+  EXPECT_CALL(client_, OnNegotiated(_, _)).Times(0);
+  message_port_->ReceiveMessage(kValidOfferMessage);
+  EXPECT_TRUE(message_port_->posted_messages().empty());
+  session_->SetCustomMessageHandler("urn:x-cast:com.example.custom", nullptr);
+}
+
+TEST_F(ReceiverSessionTest,
+       DestroyFromOnReceiversDestroyingDuringInactivityTimeoutIsSafe) {
+  EXPECT_CALL(client_, OnNegotiated(session_.get(), _));
+  message_port_->ReceiveMessage(kValidOfferMessage);
+
+  EXPECT_CALL(client_,
+              OnReceiversDestroying(session_.get(),
+                                    ReceiverSession::Client::kEndOfSession))
+      .WillOnce([this](const ReceiverSession*,
+                       ReceiverSession::Client::ReceiversDestroyingReason) {
+        session_.reset();
+      });
+  EXPECT_CALL(client_, OnError(_, _)).Times(0);
+
+  clock_.Advance(kDefaultSessionInactivityTimeout);
+  EXPECT_FALSE(session_);
+}
+
+TEST_F(ReceiverSessionTest, DestroyFromOnErrorDuringInactivityTimeoutIsSafe) {
+  EXPECT_CALL(client_, OnNegotiated(session_.get(), _));
+  message_port_->ReceiveMessage(kValidOfferMessage);
+
+  InSequence s;
+  EXPECT_CALL(client_,
+              OnReceiversDestroying(session_.get(),
+                                    ReceiverSession::Client::kEndOfSession));
+  EXPECT_CALL(client_,
+              OnError(session_.get(),
+                      CodeEquals(Error::Code::kSessionInactivityTimeout)))
+      .WillOnce(
+          [this](const ReceiverSession*, const Error&) { session_.reset(); });
+
+  clock_.Advance(kDefaultSessionInactivityTimeout);
+  EXPECT_FALSE(session_);
+}
+
+TEST_F(ReceiverSessionTest, UsesConfiguredInactivityTimeoutAndRuntimeOverride) {
+  ReceiverConstraints constraints;
+  constraints.session_inactivity_timeout = std::chrono::seconds(30);
+  SetUpWithConstraints(std::move(constraints));
+
+  EXPECT_CALL(client_, OnNegotiated(session_.get(), _));
+  message_port_->ReceiveMessage(kValidOfferMessage);
+
+  // Remains active past the 15s default up to just before the 30s constraint.
+  clock_.Advance(std::chrono::seconds(30) - std::chrono::milliseconds(1));
+
+  // Extending the timeout at runtime (e.g., after an embedder parses CONFIG)
+  // reschedules the active timer for the new 60s window.
+  session_->SetSessionInactivityTimeout(std::chrono::seconds(60));
+  clock_.Advance(std::chrono::seconds(60) - std::chrono::milliseconds(1));
+
+  InSequence s;
+  EXPECT_CALL(client_,
+              OnReceiversDestroying(session_.get(),
+                                    ReceiverSession::Client::kEndOfSession));
+  EXPECT_CALL(client_,
+              OnError(session_.get(),
+                      CodeEquals(Error::Code::kSessionInactivityTimeout)));
+  clock_.Advance(std::chrono::milliseconds(1));
+}
+
+TEST_F(ReceiverSessionTest, SetSessionInactivityTimeoutBeforeNegotiation) {
+  session_->SetSessionInactivityTimeout(std::chrono::seconds(5));
+  EXPECT_CALL(client_, OnNegotiated(session_.get(), _));
+  message_port_->ReceiveMessage(kValidOfferMessage);
+
+  clock_.Advance(std::chrono::seconds(5) - std::chrono::milliseconds(1));
+
+  InSequence s;
+  EXPECT_CALL(client_,
+              OnReceiversDestroying(session_.get(),
+                                    ReceiverSession::Client::kEndOfSession));
+  EXPECT_CALL(client_,
+              OnError(session_.get(),
+                      CodeEquals(Error::Code::kSessionInactivityTimeout)));
+  clock_.Advance(std::chrono::milliseconds(1));
+}
+
+TEST_F(ReceiverSessionTest,
+       IgnoresSocketAndMessengerErrorsAfterInactivityTimeout) {
+  EXPECT_CALL(client_, OnNegotiated(session_.get(), _));
+  message_port_->ReceiveMessage(kValidOfferMessage);
+
+  InSequence s;
+  EXPECT_CALL(client_,
+              OnReceiversDestroying(session_.get(),
+                                    ReceiverSession::Client::kEndOfSession));
+  EXPECT_CALL(client_,
+              OnError(session_.get(),
+                      CodeEquals(Error::Code::kSessionInactivityTimeout)));
+  clock_.Advance(kDefaultSessionInactivityTimeout);
+  ::testing::Mock::VerifyAndClearExpectations(&client_);
+
+  // Late socket invalidation or message-port errors arriving before an
+  // async-teardown client destroys `session_` must not fire a second OnError().
+  EXPECT_CALL(client_, OnError(_, _)).Times(0);
+  environment_->SetSocketStateForTesting(Environment::SocketState::kInvalid);
+  session_->OnSocketInvalid(
+      Error(Error::Code::kSocketFailure, "late socket failure"));
+  message_port_->ReceiveError(
+      Error(Error::Code::kUnknownError, "late message port error"));
+}
+
+TEST_F(ReceiverSessionTest,
+       RealSenderAndReceiverStayAliveDuringStaticScreenAndTimeOutOnDrop) {
+  class LoopbackMessagePort final : public MessagePort {
+   public:
+    LoopbackMessagePort(TaskRunner& task_runner, std::string local_id)
+        : task_runner_(task_runner), local_id_(std::move(local_id)) {}
+
+    void set_peer(LoopbackMessagePort* peer) { peer_ = peer; }
+
+    void SetClient(MessagePort::Client& client) override { client_ = &client; }
+    void ResetClient() override { client_ = nullptr; }
+
+    void PostMessage(const std::string& /*destination_sender_id*/,
+                     const std::string& message_namespace,
+                     const std::string& message) override {
+      task_runner_->PostTask(
+          [peer = peer_, source_id = local_id_, message_namespace, message]() {
+            if (peer && peer->client_) {
+              peer->client_->OnMessage(source_id, message_namespace, message);
+            }
+          });
+    }
+
+   private:
+    const raw_ref<TaskRunner> task_runner_;
+    const std::string local_id_;
+    raw_ptr<LoopbackMessagePort> peer_ = nullptr;
+    raw_ptr<MessagePort::Client> client_ = nullptr;
+  };
+
+  class MockSenderClient : public SenderSession::Client {
+   public:
+    MOCK_METHOD(void,
+                OnNegotiated,
+                (const SenderSession*,
+                 SenderSession::ConfiguredSenders,
+                 capture_recommendations::Recommendations),
+                (override));
+    MOCK_METHOD(void,
+                OnError,
+                (const SenderSession*, const Error&),
+                (override));
+  };
+
+  const IPEndpoint sender_endpoint{IPAddress::kV4LoopbackAddress(), 20001};
+  const IPEndpoint receiver_endpoint{IPAddress::kV4LoopbackAddress(), 20002};
+
+  auto sender_env = std::make_unique<NiceMock<MockEnvironment>>(&FakeClock::now,
+                                                                task_runner_);
+  ON_CALL(*sender_env, GetBoundLocalEndpoint())
+      .WillByDefault(Return(sender_endpoint));
+  sender_env->SetSocketStateForTesting(Environment::SocketState::kReady);
+
+  auto receiver_env = std::make_unique<NiceMock<MockEnvironment>>(
+      &FakeClock::now, task_runner_);
+  ON_CALL(*receiver_env, GetBoundLocalEndpoint())
+      .WillByDefault(Return(receiver_endpoint));
+  receiver_env->SetSocketStateForTesting(Environment::SocketState::kReady);
+
+  bool drop_udp = false;
+  int sender_to_receiver_packets = 0;
+  int receiver_to_sender_packets = 0;
+
+  ON_CALL(*sender_env, SendPacket(_, _))
+      .WillByDefault([&](ByteView packet, PacketMetadata) {
+        if (drop_udp) {
+          return;
+        }
+        ++sender_to_receiver_packets;
+        std::vector<uint8_t> copy(packet.begin(), packet.end());
+        task_runner_.PostTask([env = receiver_env.get(), sender_endpoint,
+                               &drop_udp, data = std::move(copy)]() {
+          if (drop_udp) {
+            return;
+          }
+          UdpPacket udp(data.begin(), data.end());
+          udp.set_source(sender_endpoint);
+          static_cast<UdpSocket::Client*>(env)->OnRead(nullptr, std::move(udp));
+        });
+      });
+
+  ON_CALL(*receiver_env, SendPacket(_, _))
+      .WillByDefault([&](ByteView packet, PacketMetadata) {
+        if (drop_udp) {
+          return;
+        }
+        ++receiver_to_sender_packets;
+        std::vector<uint8_t> copy(packet.begin(), packet.end());
+        task_runner_.PostTask([env = sender_env.get(), receiver_endpoint,
+                               &drop_udp, data = std::move(copy)]() {
+          if (drop_udp) {
+            return;
+          }
+          UdpPacket udp(data.begin(), data.end());
+          udp.set_source(receiver_endpoint);
+          static_cast<UdpSocket::Client*>(env)->OnRead(nullptr, std::move(udp));
+        });
+      });
+
+  LoopbackMessagePort sender_port(task_runner_, "sender-1");
+  LoopbackMessagePort receiver_port(task_runner_, "receiver-1");
+  sender_port.set_peer(&receiver_port);
+  receiver_port.set_peer(&sender_port);
+
+  StrictMock<FakeClient> receiver_client;
+  StrictMock<MockSenderClient> sender_client;
+
+  ReceiverSession receiver_session(receiver_client, *receiver_env,
+                                   receiver_port, ReceiverConstraints{});
+  SenderSession sender_session(SenderSession::Configuration{
+      IPAddress::kV4LoopbackAddress(), sender_client, sender_env.get(),
+      &sender_port, "sender-1", "receiver-1"});
+
+  SenderSession::ConfiguredSenders senders;
+  EXPECT_CALL(receiver_client, OnNegotiated(&receiver_session, _));
+  EXPECT_CALL(sender_client, OnNegotiated(&sender_session, _, _))
+      .WillOnce([&senders](const SenderSession*,
+                           SenderSession::ConfiguredSenders configured,
+                           capture_recommendations::Recommendations) {
+        senders = std::move(configured);
+      });
+
+  ASSERT_TRUE(sender_session
+                  .Negotiate({}, {VideoCaptureConfig{VideoCodec::kVp8,
+                                                     SimpleFraction{30, 1},
+                                                     5000000,
+                                                     {Resolution{1280, 720}}}})
+                  .ok());
+  task_runner_.RunTasksUntilIdle();
+  ASSERT_TRUE(senders.video_sender);
+
+  // Enqueue a single key frame, then simulate a 30-second static/paused screen
+  // with zero new frames. Real SenderImpl/ReceiverImpl 500 ms RTCP reports
+  // must keep both sides alive past the 15-second timeout.
+  static const uint8_t kPayload[] = {1, 2, 3, 4};
+  const FrameId frame_id = senders.video_sender->GetNextFrameId();
+  EncodedFrame frame(EncodedFrame::Dependency::kKeyFrame, frame_id, frame_id,
+                     RtpTimeTicks(), clock_.now(), std::chrono::milliseconds(0),
+                     kPayload);
+  ASSERT_EQ(Sender::OK, senders.video_sender->EnqueueFrame(frame));
+  clock_.Advance(std::chrono::seconds(1));
+
+  const int initial_s2r = sender_to_receiver_packets;
+  const int initial_r2s = receiver_to_sender_packets;
+  ASSERT_GT(initial_s2r, 0);
+  ASSERT_GT(initial_r2s, 0);
+
+  for (int i = 0; i < 120; ++i) {
+    clock_.Advance(std::chrono::milliseconds(250));
+  }
+  EXPECT_GT(sender_to_receiver_packets, initial_s2r + 20);
+  EXPECT_GT(receiver_to_sender_packets, initial_r2s + 20);
+
+  // Sever the UDP path and verify both sides time out after 15 seconds.
+  drop_udp = true;
+  {
+    InSequence s;
+    EXPECT_CALL(receiver_client,
+                OnReceiversDestroying(&receiver_session,
+                                      ReceiverSession::Client::kEndOfSession));
+    EXPECT_CALL(receiver_client,
+                OnError(&receiver_session,
+                        CodeEquals(Error::Code::kSessionInactivityTimeout)));
+  }
+  EXPECT_CALL(sender_client,
+              OnError(&sender_session,
+                      CodeEquals(Error::Code::kSessionInactivityTimeout)));
+
+  for (int i = 0; i < 64; ++i) {
+    clock_.Advance(std::chrono::milliseconds(250));
+  }
+
+  senders.audio_sender.reset();
+  senders.video_sender.reset();
 }
 
 }  // namespace openscreen::cast

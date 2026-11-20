@@ -291,6 +291,7 @@ void ReceiverImpl::OnReceivedRtpPacket(Clock::time_point arrival_time,
                        << " bytes as an RTP packet failed.";
     return;
   }
+  packet_router_->OnValidPacketReceived();
   stats_tracker_.OnReceivedValidRtpPacket(part->sequence_number,
                                           part->rtp_timestamp, arrival_time);
 
@@ -463,6 +464,7 @@ void ReceiverImpl::OnReceivedRtcpPacket(Clock::time_point arrival_time,
                        << " bytes as an RTCP packet failed.";
     return;
   }
+  packet_router_->OnValidPacketReceived();
 
   TRACE_DEFAULT_SCOPED1(TraceCategory::kReceiver, "packet_id",
                         parsed_report->report_id);

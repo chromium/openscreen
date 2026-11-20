@@ -341,7 +341,15 @@ SenderSession::SenderSession(Configuration config)
           OSP_LOG_WARN << "Failed to send INPUT message: " << error;
         }
       }),
-      packet_router_(*config_.environment) {
+      packet_router_(*config_.environment),
+      inactivity_alarm_(config_.environment->now_function(),
+                        config_.environment->task_runner()) {
+  packet_router_.SetPacketActivityCallbacks(
+      SenderPacketRouter::PacketActivityCallbacks{
+          .on_outbound_packet_sent = [this] { OnOutboundPacketSent(); },
+          .on_rtcp_received = [this] { OnRtcpPacketReceived(); },
+          .on_all_senders_destroyed = [this] { DisarmInactivityTimer(); },
+      });
   messenger_.SetHandler(ReceiverMessage::Type::kInput,
                         [this](ErrorOr<ReceiverMessage> message) {
                           this->OnInputMessage(std::move(message));
@@ -350,12 +358,15 @@ SenderSession::SenderSession(Configuration config)
   if (config_.udp_receive_buffer_size.has_value()) {
     config_.environment->SetReceiveBufferSize(*config_.udp_receive_buffer_size);
   }
+  OSP_CHECK_GT(config_.session_inactivity_timeout,
+               std::chrono::milliseconds::zero());
   if (config_.udp_send_buffer_size.has_value()) {
     config_.environment->SetSendBufferSize(*config_.udp_send_buffer_size);
   }
 }
 
 SenderSession::~SenderSession() {
+  DisarmInactivityTimer();
   config_.environment->SetStatisticsCollector(nullptr);
 }
 
@@ -454,6 +465,7 @@ void SenderSession::SendInputMessage(const InputMessage& message) {
 }
 
 void SenderSession::ResetState() {
+  DisarmInactivityTimer();
   state_ = State::kIdle;
   current_negotiation_.reset();
   SenderDataSession::Reset(data_session_);
@@ -466,19 +478,26 @@ Error SenderSession::StartNegotiation(
   // Any data session belongs to the previous negotiation. Streaming state is
   // left alone until the new ANSWER arrives.
   SenderDataSession::Reset(data_session_);
-  current_negotiation_ =
-      std::unique_ptr<InProcessNegotiation>(new InProcessNegotiation{
-          offer, std::move(audio_configs), std::move(video_configs)});
+  const int sequence_number = ++current_sequence_number_;
+  current_negotiation_ = std::unique_ptr<InProcessNegotiation>(
+      new InProcessNegotiation{offer, std::move(audio_configs),
+                               std::move(video_configs), sequence_number});
 
   return messenger_.SendRequest(
-      SenderMessage{SenderMessage::Type::kOffer, ++current_sequence_number_,
-                    true, std::move(offer)},
-      ReceiverMessage::Type::kAnswer, [this](ErrorOr<ReceiverMessage> message) {
-        OnAnswer(std::move(message));
+      SenderMessage{SenderMessage::Type::kOffer, sequence_number, true,
+                    std::move(offer)},
+      ReceiverMessage::Type::kAnswer,
+      [this, sequence_number](ErrorOr<ReceiverMessage> message) {
+        OnAnswer(sequence_number, std::move(message));
       });
 }
 
-void SenderSession::OnAnswer(ErrorOr<ReceiverMessage> message) {
+void SenderSession::OnAnswer(int sequence_number,
+                             ErrorOr<ReceiverMessage> message) {
+  if (!current_negotiation_ ||
+      current_negotiation_->sequence_number != sequence_number) {
+    return;
+  }
   if (!message) {
     ResetState();
     // Answer timeouts are reported separately since API consumers
@@ -657,6 +676,7 @@ void SenderSession::SpawnVideoSender(ConfiguredSenders* senders,
 SenderSession::ConfiguredSenders SenderSession::SelectSenders(
     const Answer& answer) {
   OSP_CHECK(current_negotiation_);
+  DisarmInactivityTimer();
 
   // Although we already have a message port set up with the TLS
   // address of the receiver, we don't know where to send the separate UDP
@@ -721,6 +741,38 @@ void SenderSession::OnDataSessionClosed(DataSessionBase* data_session,
   data_session_.reset();
   // The client may renegotiate or destroy this session from here.
   config_.client.OnDataSessionClosed(this, error);
+}
+
+void SenderSession::OnOutboundPacketSent() {
+  if (state_ != State::kIdle && !is_inactivity_timer_armed_) {
+    is_inactivity_timer_armed_ = true;
+    inactivity_alarm_.ScheduleFromNow([this] { OnInactivityTimeout(); },
+                                      config_.session_inactivity_timeout);
+  }
+}
+
+void SenderSession::OnRtcpPacketReceived() {
+  if (state_ != State::kIdle) {
+    is_inactivity_timer_armed_ = true;
+    inactivity_alarm_.ScheduleFromNow([this] { OnInactivityTimeout(); },
+                                      config_.session_inactivity_timeout);
+  }
+}
+
+void SenderSession::DisarmInactivityTimer() {
+  is_inactivity_timer_armed_ = false;
+  inactivity_alarm_.Cancel();
+}
+
+void SenderSession::OnInactivityTimeout() {
+  OSP_LOG_WARN << "SenderSession timed out after "
+               << config_.session_inactivity_timeout.count()
+               << "ms without RTCP packets.";
+  ResetState();
+  config_.client.OnError(
+      this,
+      Error(Error::Code::kSessionInactivityTimeout,
+            "No RTCP packets received before session inactivity timeout."));
 }
 
 }  // namespace openscreen::cast

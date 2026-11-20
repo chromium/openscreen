@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -117,6 +118,20 @@ class SenderPacketRouter : public BandwidthEstimator,
   // See also: Sender::GetRtpResumeTime().
   void RequestRtpSend(Ssrc receiver_ssrc);
 
+  struct PacketActivityCallbacks {
+    std::function<void()> on_outbound_packet_sent;
+    std::function<void()> on_rtcp_received;
+    std::function<void()> on_all_senders_destroyed;
+  };
+
+  // Sets optional session-level packet activity callbacks used to arm, extend,
+  // and disarm media inactivity timeouts.
+  void SetPacketActivityCallbacks(PacketActivityCallbacks callbacks);
+
+  // Records when a valid RTCP packet was received by a Sender.
+  void OnRtcpReceived(Clock::time_point arrival_time,
+                      Clock::duration estimated_round_trip_time);
+
   // A reasonable default maximum bitrate for bursting. Congestion control
   // should always be employed to limit the Senders' sustained/average outbound
   // data volume for "fair" use of the network.
@@ -212,6 +227,8 @@ class SenderPacketRouter : public BandwidthEstimator,
   // The parser used to route incoming packets. Picked once, so that it does
   // not change during a session.
   const RtpParserVersion rtp_parser_version_ = GetDefaultRtpParserVersion();
+
+  PacketActivityCallbacks activity_callbacks_;
 };
 
 }  // namespace openscreen::cast

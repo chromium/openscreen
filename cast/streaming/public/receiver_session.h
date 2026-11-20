@@ -5,6 +5,7 @@
 #ifndef CAST_STREAMING_PUBLIC_RECEIVER_SESSION_H_
 #define CAST_STREAMING_PUBLIC_RECEIVER_SESSION_H_
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <string>
@@ -29,8 +30,10 @@
 #include "cast/streaming/resolution.h"
 #include "cast/streaming/sender_message.h"
 #include "platform/base/ip_address.h"
+#include "util/alarm.h"
 #include "util/raw_ptr.h"
 #include "util/raw_ref.h"
+#include "util/weak_ptr.h"
 
 namespace openscreen::cast {
 
@@ -129,7 +132,11 @@ class ReceiverSession final : public Environment::SocketSubscriber,
 
     // Called whenever an error that the client may care about occurs.
     // Recoverable errors are usually logged by the receiver session instead
-    // of reported here.
+    // of reported here. When an active session times out after receiving no
+    // valid RTP or RTCP packets for the configured inactivity timeout
+    // (defaulting to `kDefaultSessionInactivityTimeout`),
+    // `OnReceiversDestroying(session, kEndOfSession)` is invoked first,
+    // followed by `OnError()` with `Error::Code::kSessionInactivityTimeout`.
     //
     // The client may destroy the session from within this callback, so the
     // session must not access any of its members after calling it.
@@ -147,9 +154,11 @@ class ReceiverSession final : public Environment::SocketSubscriber,
     // Called when the data session negotiated with the sender closes. `error`
     // is ok if the sender closed it gracefully; otherwise it describes the
     // failure. Data session failures are only reported here, never through
-    // OnError(), and don't affect streaming. Channels from OnNewDataChannel()
-    // move to DataChannel::State::kClosed. A new data session is only set up
-    // by a later OFFER.
+    // OnError(), and don't affect streaming. Not called when the data session
+    // is dropped by a new OFFER, session inactivity timeout, or destruction of
+    // this ReceiverSession. Channels from OnNewDataChannel() move to
+    // DataChannel::State::kClosed. A new data session is only set up by a
+    // later OFFER.
     virtual void OnDataSessionClosed(const ReceiverSession* session,
                                      const Error& error) {}
 
@@ -200,6 +209,12 @@ class ReceiverSession final : public Environment::SocketSubscriber,
   void SetCustomMessageHandler(
       std::string_view message_namespace,
       ReceiverSessionMessenger::CustomMessageCallback cb);
+
+  // Overrides the duration without valid RTP or RTCP packets before an active
+  // session times out with `Error::Code::kSessionInactivityTimeout`. Must be
+  // strictly positive. If a session is currently active, reschedules the
+  // inactivity timer using the new duration.
+  void SetSessionInactivityTimeout(std::chrono::milliseconds timeout);
 
   ReceiverSessionMessenger* messenger() { return messenger_.get(); }
 
@@ -281,6 +296,14 @@ class ReceiverSession final : public Environment::SocketSubscriber,
   // Handles resetting receivers and notifying the client.
   void ResetReceivers(Client::ReceiversDestroyingReason reason);
 
+  // Arms or extends the media packet inactivity timer for an active session
+  // using `session_inactivity_timeout_`.
+  void ResetInactivityTimer();
+
+  // Tears down the active receivers and notifies the client when no valid RTP
+  // or RTCP packets arrive within `session_inactivity_timeout_`.
+  void OnInactivityTimeout();
+
   // Sends an error answer reply and notifies the client of the error.
   void SendErrorAnswerReply(const std::string& sender_id,
                             int sequence_number,
@@ -322,8 +345,29 @@ class ReceiverSession final : public Environment::SocketSubscriber,
   // Whether remoting is currently active on this session.
   bool is_remoting_ = false;
 
+  // Guards against duplicate `OnReceiversDestroying()` calls if the client
+  // destroys `this` re-entrantly while receivers are being reset.
+  bool is_resetting_receivers_ = false;
+
+  // Set once `OnReceiversDestroying(..., kEndOfSession)` has been signaled
+  // (e.g. on inactivity timeout), preventing further negotiations on this
+  // session while keeping `messenger_` alive until destruction.
+  bool session_ended_ = false;
+
   // The data session negotiated by the current OFFER/ANSWER, if any.
   std::unique_ptr<ReceiverDataSession> data_session_;
+
+  // Duration without valid RTP or RTCP packets before an active session times
+  // out. Initialized from `constraints_.session_inactivity_timeout` and
+  // updatable via `SetSessionInactivityTimeout()`.
+  std::chrono::milliseconds session_inactivity_timeout_;
+
+  // Fires if an active session receives no valid RTP or RTCP packets within
+  // `session_inactivity_timeout_`.
+  Alarm inactivity_alarm_;
+
+  // Must be the last member so WeakPtrs are invalidated first on destruction.
+  WeakPtrFactory<ReceiverSession> weak_factory_{this};
 };
 
 }  // namespace openscreen::cast

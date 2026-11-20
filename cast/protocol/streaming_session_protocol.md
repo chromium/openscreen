@@ -58,10 +58,11 @@ following APIs is thus out of scope:
   [//cast/common/channel](../common/channel/) and [//cast/common/certificate](../common/certificate/)
   folders.
 
-* **Keep-alive behavior**: Although the control channel may (or may not) have
-  more sophisticated behavior for keeping a session alive, in this specific
-  protocol it is limited to a simple timeout, with [deprecated PING/PONG messages](#deprecated-messages)
-  kept in the specification.
+* **Control-channel polling**: Proactive heartbeat polling over the control
+  channel is out of scope, and initiating [`PING`](#deprecated-messages)
+  requests is deprecated. Session liveness uses media-packet timeouts, and
+  endpoints only send passive `PONG` replies on the heartbeat namespace for
+  interoperability (see [Keep Alive](#keep-alive)).
 
 * **Flinging messaging**: there is a rich suite of messages in the `media`
   namespace used for controlling flinging messages, i.e. sessions where the
@@ -108,9 +109,10 @@ directly by the receiver.
   letterboxing-elimination feature, overscan compensation (for flexibility, if
   needed), and rotation (intended for Android, not used by Chrome).
 
-* **Keep Alive**: both sender and receiver are expected to use media-level
-  activity and/or transport layer activity for keeping the connection alive.
-  There's no separate application-level keep alive message.
+* **Keep Alive**: Both sender and receiver use `RTP` and `RTCP` packet
+  activity to detect unresponsive peers during a streaming session. Endpoints
+  do not initiate `PING` requests, but must reply with `PONG` when a remote
+  peer sends `PING` on `urn:x-cast:com.google.cast.tp.heartbeat`.
 
 * **Application Protocol & Other Control Messages:** the minimum set of control
   messages required for streaming is `LAUNCH`, `STOP`, and `RECEIVER_STATUS`.
@@ -661,28 +663,60 @@ defined below.
 
 ### Keep Alive
 
-There is **no** official control/application-level keep alive, and the
-`PING` and `PONG` messages originally included in the protocol are now
-[deprecated](#deprecated-messages). The sender and receiver are both expected to
-either disconnect by inferring the session has ended through status messages, or
-independently based on media-level timeouts (the media layer must thus send an
-event to the application level to do the appropriate cleanup, but the exact
-mechanism to this is specific to particular sender and receiver
-implementations).
+Session liveness uses an asymmetric model that combines UDP media-packet
+timeouts with passive control-channel heartbeat replies:
 
-The default timeout is **15 seconds**. If no media packets (`RTP`, `ACK`,
-`NACK`, etc.) are received from the remote peer within this duration, the sender
-or receiver that failed to receive data should disconnect.
+1. **Media-packet inactivity timeout**: Both endpoints monitor incoming UDP
+   packets to verify that the remote peer remains reachable, with a default
+   inactivity timeout of **15 seconds** (configurable by embedders):
+   * **Receiver**: Monitors incoming `RTP` and `RTCP` packets. Starts the
+     inactivity timer when sending `ANSWER`, and begins returning periodic
+     500-millisecond `RTCP` reports once the sender's first valid `RTCP`
+     Sender Report arrives (which establishes the remote UDP endpoint and
+     lip-sync clock anchor).
+   * **Sender**: Monitors incoming `RTCP` packets only (receivers never send
+     `RTP`). Begins transmitting `RTCP` Sender Reports every 500 milliseconds
+     and starts its inactivity timer once it transmits its first outbound media
+     or `RTCP` packet.
+
+   After that initial exchange, both peers continue transmitting `RTCP` reports
+   every 500 milliseconds even when no new media frames arrive, such as on a
+   static screen or during paused Media Remoting. If an armed timer receives no
+   valid monitored packet within the timeout, the media layer notifies the
+   application layer so that it can close the session. Before media negotiation
+   completes, a receiver application should enforce its own startup timeout
+   while waiting for the initial `OFFER` message after `LAUNCH`.
+
+2. **Passive heartbeat replies (`urn:x-cast:com.google.cast.tp.heartbeat`)**:
+   Initiating [`PING` requests](#deprecated-messages) is deprecated, and
+   senders and receivers should not run periodic `PING` timers. However, many
+   shipped Cast receivers and mobile sender SDKs still send `PING` messages and
+   close the TLS socket if no `PONG` arrives. For interoperability, every Cast
+   sender and receiver **must** reply to incoming `PING` messages on
+   `urn:x-cast:com.google.cast.tp.heartbeat`. When an endpoint receives a UTF-8
+   JSON payload with `"type": "PING"`, a non-empty `source_id` other than `*`,
+   and a non-empty `destination_id`, it must send a UTF-8 JSON reply on the same
+   namespace with `destination_id` set to the incoming `source_id` and
+   `source_id` set to the incoming `destination_id` (or `transport-0` when the
+   incoming `destination_id` is the broadcast wildcard `*`):
+
+   ```json
+   {
+     "type": "PONG"
+   }
+   ```
 
 *** aside
-In legacy Cast devices, an application-level "keep-alive" message was used both
-by the sender and the receiver to terminate a streaming session. This was used
-to handle a variety of scenarios, with the most common being the desire to
-quickly end a session when a user closes their laptop (for example).
+Legacy Cast implementations relied on bidirectional `PING` timers on the control
+channel to detect abrupt disconnects, such as a user closing a laptop lid.
 
-This approach was abandoned in favor of relying on ACKs, status messages, and
-timeouts due to these mechanisms resulting in more robust streaming sessions,
-as well as reducing unnecessary network traffic and battery drain.
+Modern libcast sessions replace active `PING` polling with `RTP` and `RTCP`
+inactivity timeouts to avoid unnecessary control-channel traffic and battery
+drain, while retaining passive `PONG` replies for backward compatibility.
+
+NOTE: `ApplicationAgent` does not yet enforce the wildcard `source_id` /
+`destination_id` rules above; see `HeartbeatNamespaceHandler` in
+`//cast/common/channel/` for the spec-compliant handler.
 ***
 
 ### Security Considerations
@@ -707,10 +741,9 @@ authentication protocol are outside the scope of this document.
 
 ### Deprecated Messages
 
-Several message types were originally included in the Cast v2 specification,
-but have become deprecated and may or may not be implemented on modern Cast
-devices and are not required for devices to be compliant Cast senders or
-receivers.
+Several message types from the original Cast v2 specification are deprecated.
+Except where noted below, modern Cast senders and receivers do not need to
+implement these messages for compliance.
 
 These message types are called out in the [CastMessageType](../common/channel/message_util.h)
 enum in the libcast implementation, as well as listed here:
@@ -727,10 +760,11 @@ enum in the libcast implementation, as well as listed here:
 
 * `PRESENTATION` (*request*): controls zooming, panning, rotation.
 
-* `PING` (*request*): sent to ask the receiver if it is currently alive.
+* `PING` (*request*): sent on `urn:x-cast:com.google.cast.tp.heartbeat` to poll
+  whether the remote peer is reachable. Initiating `PING` requests is
+  deprecated, though endpoints must still reply with `PONG` when they receive a
+  `PING` (see [Keep Alive](#keep-alive)).
 
-* `PONG` (*response*): sent to inform the sender that this receiver is alive.
-*
 ## Appendix A - Sample Cast Channel Message Flow
 
 This appendix describes the typical sequence of JSON messages exchanged between

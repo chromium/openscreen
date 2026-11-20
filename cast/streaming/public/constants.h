@@ -36,6 +36,11 @@ inline constexpr int kDefaultCastPort = 8010;
 // senders and receivers regularly send RTCP reports to their peer.
 inline constexpr std::chrono::milliseconds kRtcpReportInterval(500);
 
+// Default duration without receiving any valid RTP or RTCP packets from the
+// remote peer before an active streaming session disconnects due to
+// inactivity.
+inline constexpr std::chrono::seconds kDefaultSessionInactivityTimeout(15);
+
 // This is an important system-wide constant.  This limits how much history
 // the implementation must retain in order to process the acknowledgements of
 // past frames.

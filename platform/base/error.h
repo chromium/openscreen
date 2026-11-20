@@ -206,6 +206,10 @@ class Error {
 
     // A generic message timeout occured.
     kMessageTimeout = 110,
+
+    // No valid RTP or RTCP packets were received from the remote peer before
+    // the session inactivity timeout elapsed.
+    kSessionInactivityTimeout = 111,
   };
 
   Error();

@@ -5,6 +5,7 @@
 #ifndef CAST_STREAMING_PUBLIC_SENDER_SESSION_H_
 #define CAST_STREAMING_PUBLIC_SENDER_SESSION_H_
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -30,6 +31,7 @@
 #include "cast/streaming/sender_packet_router.h"
 #include "platform/api/web_transport.h"
 #include "platform/base/ip_address.h"
+#include "util/alarm.h"
 #include "util/json/json_serialization.h"
 #include "util/json/json_value.h"
 #include "util/raw_ptr.h"
@@ -94,8 +96,9 @@ class SenderSession final : private DataSessionBase::Delegate {
     // away.
     //
     // `data_session` is owned by this SenderSession and stays valid until
-    // the first of: OnDataSessionClosed(), the next Negotiate() or
-    // NegotiateRemoting() call, or destruction of this SenderSession.
+    // the first of: OnDataSessionClosed(), OnError() with
+    // kSessionInactivityTimeout, the next Negotiate() or NegotiateRemoting()
+    // call, or destruction of this SenderSession.
     virtual void OnDataSessionOpened(const SenderSession* session,
                                      DataSession& data_session) {}
 
@@ -104,8 +107,8 @@ class SenderSession final : private DataSessionBase::Delegate {
     // `error` is ok if the receiver closed it gracefully; otherwise it
     // describes the failure. Data session failures are only reported here,
     // never through OnError(), and don't affect streaming. Not called when
-    // the data session is dropped by Negotiate()/NegotiateRemoting() or
-    // destruction of this SenderSession.
+    // the data session is dropped by Negotiate()/NegotiateRemoting(), session
+    // inactivity timeout, or destruction of this SenderSession.
     virtual void OnDataSessionClosed(const SenderSession* session,
                                      const Error& error) {}
 
@@ -122,6 +125,10 @@ class SenderSession final : private DataSessionBase::Delegate {
     //   trying to get capabilities.
     // * kRemotingNotSupported: the receiver does not support remoting, or
     //   uses a version that is too new for us.
+    // * kSessionInactivityTimeout: no valid RTCP packets were received from
+    //   the receiver within `Configuration::session_inactivity_timeout`
+    //   (defaulting to `kDefaultSessionInactivityTimeout`) after sending
+    //   began.
     virtual void OnError(const SenderSession* session, const Error& error) = 0;
 
    protected:
@@ -177,6 +184,12 @@ class SenderSession final : private DataSessionBase::Delegate {
     // If set, enables support for DataChannels backed by WebTransport. Leave
     // unset if the embedder has no WebTransport implementation.
     CreateWebTransportClientCallback create_web_transport_client;
+
+    // Duration without receiving any valid RTCP packets from the receiver
+    // after transmission begins before the session times out with
+    // `Error::Code::kSessionInactivityTimeout`. Must be strictly positive.
+    std::chrono::milliseconds session_inactivity_timeout =
+        kDefaultSessionInactivityTimeout;
   };
 
   // The SenderSession assumes that the passed in client, environment, and
@@ -249,6 +262,9 @@ class SenderSession final : private DataSessionBase::Delegate {
     std::vector<AudioCaptureConfig> audio_configs;
     std::vector<VideoCaptureConfig> video_configs;
 
+    // The sequence number of the OFFER request awaiting an ANSWER.
+    int sequence_number = 0;
+
     // The answer message for this negotiation, which may be invalid if we
     // haven't received an answer yet.
     Answer answer;
@@ -280,7 +296,7 @@ class SenderSession final : private DataSessionBase::Delegate {
                          Offer offer);
 
   // Specific message type handler methods.
-  void OnAnswer(ErrorOr<ReceiverMessage> message);
+  void OnAnswer(int sequence_number, ErrorOr<ReceiverMessage> message);
   void OnCapabilitiesResponse(ErrorOr<ReceiverMessage> message);
   void OnInputMessage(ErrorOr<ReceiverMessage> message);
 
@@ -316,6 +332,12 @@ class SenderSession final : private DataSessionBase::Delegate {
   void OnDataSessionOpened(DataSessionBase* data_session) override;
   void OnDataSessionClosed(DataSessionBase* data_session,
                            const Error& error) override;
+
+  // Arms, extends, or disarms the receiver RTCP inactivity timeout.
+  void OnOutboundPacketSent();
+  void OnRtcpPacketReceived();
+  void DisarmInactivityTimer();
+  void OnInactivityTimeout();
 
   // This session's configuration.
   Configuration config_;
@@ -356,6 +378,14 @@ class SenderSession final : private DataSessionBase::Delegate {
 
   // The data session negotiated by the current OFFER/ANSWER, if any.
   std::unique_ptr<SenderDataSession> data_session_;
+
+  // True once outbound media or RTCP packets have been transmitted for the
+  // current negotiation, arming `inactivity_alarm_`.
+  bool is_inactivity_timer_armed_ = false;
+
+  // Fires if no valid RTCP packets arrive from the receiver within
+  // `config_.session_inactivity_timeout` after transmission begins.
+  Alarm inactivity_alarm_;
 };  // namespace cast
 
 }  // namespace openscreen::cast

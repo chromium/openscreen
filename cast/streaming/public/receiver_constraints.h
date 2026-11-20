@@ -190,6 +190,12 @@ class ReceiverConstraints {
   // Leave unset if the embedder has no WebTransport implementation, in which
   // case the ANSWER never includes a data transport.
   CreateWebTransportServerCallback create_web_transport_server;
+
+  // Duration without receiving any valid RTP or RTCP packets from the sender
+  // before an active session times out with
+  // `Error::Code::kSessionInactivityTimeout`. Must be strictly positive.
+  std::chrono::milliseconds session_inactivity_timeout =
+      kDefaultSessionInactivityTimeout;
 };
 
 }  // namespace openscreen::cast

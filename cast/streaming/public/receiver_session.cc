@@ -128,6 +128,9 @@ ReceiverSession::ReceiverSession(Client& client,
           message_port,
           session_id_,
           [this](Error error) {
+            if (session_ended_) {
+              return;
+            }
             OSP_DLOG_WARN << "Got a session messenger error: " << error;
             client_->OnError(this, error);
           })),
@@ -143,13 +146,19 @@ ReceiverSession::ReceiverSession(Client& client,
             OSP_LOG_WARN << "Failed to send input message: " << error;
           }
         }
-      }) {
+      }),
+      session_inactivity_timeout_(constraints_.session_inactivity_timeout),
+      inactivity_alarm_(environment_->now_function(),
+                        environment_->task_runner()) {
+  OSP_CHECK_GT(session_inactivity_timeout_, std::chrono::milliseconds::zero());
   OSP_CHECK(std::none_of(
       constraints_.video_codecs.begin(), constraints_.video_codecs.end(),
       [](VideoCodec c) { return c == VideoCodec::kNotSpecified; }));
   OSP_CHECK(std::none_of(
       constraints_.audio_codecs.begin(), constraints_.audio_codecs.end(),
       [](AudioCodec c) { return c == AudioCodec::kNotSpecified; }));
+
+  packet_router_.SetPacketActivityCallback([this] { ResetInactivityTimer(); });
 
   messenger_->SetHandler(
       SenderMessage::Type::kOffer,
@@ -176,6 +185,8 @@ ReceiverSession::ReceiverSession(Client& client,
 
 ReceiverSession::~ReceiverSession() {
   environment_->SetSocketSubscriber(nullptr);
+  session_ended_ = true;
+  inactivity_alarm_.Cancel();
   // messenger_ must be destroyed before OnReceiversDestroying runs, since it
   // calls message_port_.ResetClient(). That MessagePort is destroyed before
   // OnReceiversDestroying returns. See crbug.com/374199735 for more details.
@@ -202,6 +213,15 @@ void ReceiverSession::SetCustomMessageHandler(
   messenger_->SetCustomMessageHandler(message_namespace, std::move(cb));
 }
 
+void ReceiverSession::SetSessionInactivityTimeout(
+    std::chrono::milliseconds timeout) {
+  OSP_CHECK_GT(timeout, std::chrono::milliseconds::zero());
+  session_inactivity_timeout_ = timeout;
+  if (!session_ended_ && (current_audio_receiver_ || current_video_receiver_)) {
+    ResetInactivityTimer();
+  }
+}
+
 void ReceiverSession::SendInputMessage(const InputMessage& message) {
   if (negotiated_sender_id_.empty()) {
     OSP_DLOG_WARN << "Can't send an INPUT message without a currently "
@@ -213,6 +233,10 @@ void ReceiverSession::SendInputMessage(const InputMessage& message) {
 }
 
 void ReceiverSession::OnSocketReady() {
+  if (session_ended_) {
+    pending_offer_.reset();
+    return;
+  }
   if (pending_offer_) {
     // InitializeSession() may notify the client, which is allowed to destroy
     // `this`, so take the pending offer out of our members first and don't
@@ -223,6 +247,10 @@ void ReceiverSession::OnSocketReady() {
 }
 
 void ReceiverSession::OnSocketInvalid(const Error& error) {
+  if (session_ended_) {
+    pending_offer_.reset();
+    return;
+  }
   if (pending_offer_) {
     SendErrorAnswerReply(pending_offer_->sender_id,
                          pending_offer_->sequence_number, error);
@@ -241,6 +269,9 @@ bool ReceiverSession::PendingOffer::IsValid() const {
 
 void ReceiverSession::OnOffer(const std::string& sender_id,
                               SenderMessage message) {
+  if (session_ended_) {
+    return;
+  }
   // We just drop offers we can't respond to. Note that libcast senders will
   // always send a strictly positive sequence numbers, but zero is permitted
   // by the spec.
@@ -318,6 +349,9 @@ void ReceiverSession::OnOffer(const std::string& sender_id,
 
 void ReceiverSession::OnCapabilitiesRequest(const std::string& sender_id,
                                             SenderMessage message) {
+  if (session_ended_) {
+    return;
+  }
   if (message.sequence_number < 0) {
     OSP_DLOG_WARN
         << "Dropping offer with missing sequence number, can't respond";
@@ -482,9 +516,11 @@ void ReceiverSession::InitializeSession(const PendingOffer& properties) {
 
   if (properties.mode == CastMode::kMirroring) {
     is_remoting_ = false;
+    ResetInactivityTimer();
     client_->OnNegotiated(this, std::move(receivers));
   } else {
     is_remoting_ = true;
+    ResetInactivityTimer();
     client_->OnRemotingNegotiated(
         this, RemotingNegotiation{std::move(receivers), &rpc_messenger_});
   }
@@ -558,13 +594,51 @@ ReceiverSession::ConfiguredReceivers ReceiverSession::SpawnReceivers(
 }
 
 void ReceiverSession::ResetReceivers(Client::ReceiversDestroyingReason reason) {
+  inactivity_alarm_.Cancel();
+  if (is_resetting_receivers_) {
+    return;
+  }
   if (current_video_receiver_ || current_audio_receiver_) {
+    is_resetting_receivers_ = true;
+    const WeakPtr<ReceiverSession> weak_this = weak_factory_.GetWeakPtr();
     client_->OnReceiversDestroying(this, reason);
+    if (!weak_this) {
+      return;
+    }
+    is_resetting_receivers_ = false;
     current_audio_receiver_.reset();
     current_video_receiver_.reset();
     rpc_messenger_.Reset();
   }
   is_remoting_ = false;
+}
+
+void ReceiverSession::ResetInactivityTimer() {
+  if (current_audio_receiver_ || current_video_receiver_) {
+    inactivity_alarm_.ScheduleFromNow([this] { OnInactivityTimeout(); },
+                                      session_inactivity_timeout_);
+  }
+}
+
+void ReceiverSession::OnInactivityTimeout() {
+  OSP_LOG_WARN << "ReceiverSession timed out after "
+               << session_inactivity_timeout_.count()
+               << "ms without RTP or RTCP packets.";
+  const WeakPtr<ReceiverSession> weak_this = weak_factory_.GetWeakPtr();
+  session_ended_ = true;
+  environment_->SetSocketSubscriber(nullptr);
+  inactivity_alarm_.Cancel();
+  pending_offer_.reset();
+  ReceiverDataSession::Reset(data_session_);
+  negotiated_sender_id_.clear();
+  ResetReceivers(Client::kEndOfSession);
+  if (!weak_this) {
+    return;
+  }
+  client_->OnError(
+      this, Error(Error::Code::kSessionInactivityTimeout,
+                  "No RTP or RTCP packets received before session inactivity "
+                  "timeout."));
 }
 
 Answer ReceiverSession::ConstructAnswer(const PendingOffer& properties) {

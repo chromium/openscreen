@@ -7,6 +7,7 @@
 
 #include <stdint.h>
 
+#include <functional>
 #include <utility>
 #include <vector>
 
@@ -54,6 +55,15 @@ class ReceiverPacketRouter final : public Environment::PacketConsumer {
   // has not been called yet.
   void SendRtcpPacket(ByteView packet);
 
+  using PacketActivityCallback = std::function<void()>;
+
+  // Sets an optional callback invoked whenever a registered PacketConsumer
+  // parses a valid RTP or RTCP packet.
+  void SetPacketActivityCallback(PacketActivityCallback callback);
+
+  // Called by a PacketConsumer after parsing a valid RTP or RTCP packet.
+  void OnValidPacketReceived();
+
  private:
   // Environment::PacketConsumer implementation.
   void OnReceivedPacket(const IPEndpoint& source,
@@ -63,6 +73,8 @@ class ReceiverPacketRouter final : public Environment::PacketConsumer {
   const raw_ref<Environment> environment_;
 
   FlatMap<Ssrc, raw_ptr<PacketConsumer>> receivers_;
+
+  PacketActivityCallback on_packet_activity_;
 
   // The parser used to route packets. Picked once, so that it does not change
   // during a session.

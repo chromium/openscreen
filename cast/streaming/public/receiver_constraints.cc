@@ -179,6 +179,7 @@ ReceiverConstraints& ReceiverConstraints::operator=(
     remoting = std::make_unique<RemotingConstraints>(*other.remoting);
   }
   create_web_transport_server = other.create_web_transport_server;
+  session_inactivity_timeout = other.session_inactivity_timeout;
   return *this;
 }
 

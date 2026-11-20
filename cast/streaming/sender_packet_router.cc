@@ -71,6 +71,23 @@ void SenderPacketRouter::OnSenderDestroyed(Ssrc receiver_ssrc) {
   // If there are no longer any Senders, suspend receiving RTCP packets.
   if (senders_.empty()) {
     environment_->DropIncomingPackets();
+    if (activity_callbacks_.on_all_senders_destroyed) {
+      activity_callbacks_.on_all_senders_destroyed();
+    }
+  }
+}
+
+void SenderPacketRouter::SetPacketActivityCallbacks(
+    PacketActivityCallbacks callbacks) {
+  activity_callbacks_ = std::move(callbacks);
+}
+
+void SenderPacketRouter::OnRtcpReceived(
+    Clock::time_point arrival_time,
+    Clock::duration estimated_round_trip_time) {
+  BandwidthEstimator::OnRtcpReceived(arrival_time, estimated_round_trip_time);
+  if (activity_callbacks_.on_rtcp_received) {
+    activity_callbacks_.on_rtcp_received();
   }
 }
 
@@ -169,6 +186,10 @@ void SenderPacketRouter::SendBurstOfPackets() {
 
   BandwidthEstimator::OnBurstComplete(rtcp_sent.num_bytes + rtp_sent.num_bytes,
                                       burst_time);
+  if ((rtcp_sent.num_packets + rtp_sent.num_packets) > 0 &&
+      activity_callbacks_.on_outbound_packet_sent) {
+    activity_callbacks_.on_outbound_packet_sent();
+  }
 
   ScheduleNextBurst();
 }

@@ -13,11 +13,15 @@
 #include <utility>
 
 #include "cast/streaming/capture_configs.h"
+#include "cast/streaming/impl/compound_rtcp_builder.h"
 #include "cast/streaming/impl/message_constants.h"
+#include "cast/streaming/impl/rtcp_session.h"
 #include "cast/streaming/input.pb.h"
 #include "cast/streaming/public/capture_recommendations.h"
+#include "cast/streaming/public/constants.h"
 #include "cast/streaming/public/data_channel.h"
 #include "cast/streaming/public/data_session.h"
+#include "cast/streaming/public/encoded_frame.h"
 #include "cast/streaming/public/protobuf_messenger.h"
 #include "cast/streaming/public/receiver_message.h"
 #include "cast/streaming/testing/mock_environment.h"
@@ -444,6 +448,26 @@ class SenderSessionTest : public ::testing::Test {
     ::testing::Mock::VerifyAndClearExpectations(&client_);
     ASSERT_TRUE(web_transport_client_);
     ASSERT_TRUE(web_transport_client_->last_session_);
+  }
+
+  void EnqueueFirstKeyFrame(Sender& sender) {
+    static const uint8_t kFramePayload[] = {1, 2, 3, 4};
+    const FrameId frame_id = sender.GetNextFrameId();
+    EncodedFrame frame(EncodedFrame::Dependency::kKeyFrame, frame_id, frame_id,
+                       RtpTimeTicks(), clock_.now(),
+                       std::chrono::milliseconds(0), kFramePayload);
+    ASSERT_EQ(Sender::OK, sender.EnqueueFrame(frame));
+    task_runner_.RunTasksUntilIdle();
+  }
+
+  void DeliverUdpPacketFromReceiver(
+      ByteView payload,
+      const IPEndpoint& receiver_endpoint = IPEndpoint{
+          IPAddress::kV4LoopbackAddress(), 1234}) {
+    UdpPacket packet(payload.begin(), payload.end());
+    packet.set_source(receiver_endpoint);
+    static_cast<UdpSocket::Client*>(environment_.get())
+        ->OnRead(nullptr, std::move(packet));
   }
 
  protected:
@@ -1357,6 +1381,386 @@ TEST_F(SenderSessionTest, DoesNotOpenDataSessionWithoutClient) {
   message_port_->ReceiveMessage(
       ConstructAnswerFromOffer(CastMode::kMirroring, true));
   task_runner_.RunTasksUntilIdle();
+}
+
+TEST_F(SenderSessionTest, TimesOutWhenReceiverSendsNoRtcpAfterSendingBegins) {
+  NegotiateMirroringWithValidConfigs();
+  SenderSession::ConfiguredSenders senders;
+  EXPECT_CALL(client_, OnNegotiated(session_.get(), _, _))
+      .WillOnce([&senders](const SenderSession*,
+                           SenderSession::ConfiguredSenders configured,
+                           capture_recommendations::Recommendations) {
+        senders = std::move(configured);
+      });
+  message_port_->ReceiveMessage(ConstructAnswerFromOffer(CastMode::kMirroring));
+  ASSERT_TRUE(senders.video_sender);
+
+  // Before any outbound media or RTCP packets are sent, the receiver does not
+  // yet know the sender's UDP port, so the session remains idle without timing
+  // out.
+  clock_.Advance(std::chrono::seconds(20));
+
+  EnqueueFirstKeyFrame(*senders.video_sender);
+  clock_.Advance(kDefaultSessionInactivityTimeout -
+                 std::chrono::milliseconds(1));
+
+  EXPECT_CALL(client_,
+              OnError(session_.get(),
+                      CodeEquals(Error::Code::kSessionInactivityTimeout)));
+  clock_.Advance(std::chrono::milliseconds(1));
+
+  senders.audio_sender.reset();
+  senders.video_sender.reset();
+}
+
+TEST_F(SenderSessionTest, RtcpReceiverReportsKeepPausedSessionAlive) {
+  NegotiateMirroringWithValidConfigs();
+  SenderSession::ConfiguredSenders senders;
+  EXPECT_CALL(client_, OnNegotiated(session_.get(), _, _))
+      .WillOnce([&senders](const SenderSession*,
+                           SenderSession::ConfiguredSenders configured,
+                           capture_recommendations::Recommendations) {
+        senders = std::move(configured);
+      });
+  message_port_->ReceiveMessage(ConstructAnswerFromOffer(CastMode::kMirroring));
+  ASSERT_TRUE(senders.video_sender);
+
+  EnqueueFirstKeyFrame(*senders.video_sender);
+
+  RtcpSession rtcp_session(senders.video_sender->config().sender_ssrc,
+                           senders.video_sender->config().receiver_ssrc,
+                           clock_.now());
+  CompoundRtcpBuilder rtcp_builder(rtcp_session);
+  rtcp_builder.SetCheckpointFrame(FrameId::first());
+  uint8_t buffer[kRequiredNetworkPacketSize];
+
+  // Simulate 25 seconds with zero new RTP frames, kept alive by periodic RTCP
+  // feedback from the receiver.
+  for (int i = 0; i < 5; ++i) {
+    clock_.Advance(std::chrono::seconds(5));
+    const ByteBuffer packet = rtcp_builder.BuildPacket(clock_.now(), buffer);
+    DeliverUdpPacketFromReceiver(packet);
+  }
+
+  // Truncated RTCP packet with the real receiver_ssrc must fail
+  // CompoundRtcpParser::Parse() and not extend the inactivity deadline.
+  clock_.Advance(std::chrono::seconds(5));
+  const Ssrc receiver_ssrc = senders.video_sender->config().receiver_ssrc;
+  const uint8_t malformed_packet[] = {0x80,
+                                      201,
+                                      0x00,
+                                      0x02,
+                                      static_cast<uint8_t>(receiver_ssrc >> 24),
+                                      static_cast<uint8_t>(receiver_ssrc >> 16),
+                                      static_cast<uint8_t>(receiver_ssrc >> 8),
+                                      static_cast<uint8_t>(receiver_ssrc)};
+  DeliverUdpPacketFromReceiver(malformed_packet);
+
+  EXPECT_CALL(client_,
+              OnError(session_.get(),
+                      CodeEquals(Error::Code::kSessionInactivityTimeout)));
+  clock_.Advance(kDefaultSessionInactivityTimeout - std::chrono::seconds(5));
+
+  senders.audio_sender.reset();
+  senders.video_sender.reset();
+}
+
+TEST_F(SenderSessionTest, RenegotiationResetsInactivityTimeout) {
+  NegotiateMirroringWithValidConfigs();
+  SenderSession::ConfiguredSenders senders;
+  EXPECT_CALL(client_, OnNegotiated(session_.get(), _, _))
+      .WillOnce([&senders](const SenderSession*,
+                           SenderSession::ConfiguredSenders configured,
+                           capture_recommendations::Recommendations) {
+        senders = std::move(configured);
+      });
+  message_port_->ReceiveMessage(ConstructAnswerFromOffer(CastMode::kMirroring));
+  ASSERT_TRUE(senders.video_sender);
+
+  EnqueueFirstKeyFrame(*senders.video_sender);
+  clock_.Advance(std::chrono::seconds(10));
+
+  // Renegotiating disarms the old timer until the new Senders transmit a
+  // packet, and then grants a full 15-second window.
+  NegotiateMirroringWithValidConfigs();
+  EXPECT_CALL(client_, OnNegotiated(session_.get(), _, _))
+      .WillOnce([&senders](const SenderSession*,
+                           SenderSession::ConfiguredSenders configured,
+                           capture_recommendations::Recommendations) {
+        senders = std::move(configured);
+      });
+  message_port_->ReceiveMessage(ConstructAnswerFromOffer(CastMode::kMirroring));
+  ASSERT_TRUE(senders.video_sender);
+
+  EXPECT_CALL(client_, OnError(_, _)).Times(0);
+  clock_.Advance(std::chrono::seconds(20));
+  ::testing::Mock::VerifyAndClearExpectations(&client_);
+
+  EnqueueFirstKeyFrame(*senders.video_sender);
+  clock_.Advance(kDefaultSessionInactivityTimeout -
+                 std::chrono::milliseconds(1));
+
+  EXPECT_CALL(client_,
+              OnError(session_.get(),
+                      CodeEquals(Error::Code::kSessionInactivityTimeout)));
+  clock_.Advance(std::chrono::milliseconds(1));
+
+  senders.audio_sender.reset();
+  senders.video_sender.reset();
+}
+
+TEST_F(SenderSessionTest, IgnoresLateAnswerAfterInactivityTimeout) {
+  NegotiateMirroringWithValidConfigs();
+  SenderSession::ConfiguredSenders senders;
+  EXPECT_CALL(client_, OnNegotiated(session_.get(), _, _))
+      .WillOnce([&senders](const SenderSession*,
+                           SenderSession::ConfiguredSenders configured,
+                           capture_recommendations::Recommendations) {
+        senders = std::move(configured);
+      });
+  message_port_->ReceiveMessage(ConstructAnswerFromOffer(CastMode::kMirroring));
+  ASSERT_TRUE(senders.video_sender);
+
+  EnqueueFirstKeyFrame(*senders.video_sender);
+  clock_.Advance(std::chrono::seconds(12));
+
+  // Start an in-flight renegotiation OFFER (seqNum 2, 4-second reply timeout at
+  // t=16s) before the 15-second inactivity timeout fires at t=15s.
+  NegotiateMirroringWithValidConfigs();
+  const std::string late_answer =
+      ConstructAnswerFromOffer(CastMode::kMirroring);
+
+  EXPECT_CALL(client_,
+              OnError(session_.get(),
+                      CodeEquals(Error::Code::kSessionInactivityTimeout)));
+  clock_.Advance(std::chrono::seconds(3));
+  ::testing::Mock::VerifyAndClearExpectations(&client_);
+
+  // A late ANSWER arriving at t=15.5s (before the 4-second reply timeout) must
+  // be ignored rather than hitting OSP_CHECK(current_negotiation_).
+  EXPECT_CALL(client_, OnNegotiated(_, _, _)).Times(0);
+  EXPECT_CALL(client_, OnError(_, _)).Times(0);
+  clock_.Advance(std::chrono::milliseconds(500));
+  message_port_->ReceiveMessage(late_answer);
+
+  senders.audio_sender.reset();
+  senders.video_sender.reset();
+}
+
+TEST_F(SenderSessionTest, IgnoresReplyTimeoutAfterInactivityTimeout) {
+  NegotiateMirroringWithValidConfigs();
+  SenderSession::ConfiguredSenders senders;
+  EXPECT_CALL(client_, OnNegotiated(session_.get(), _, _))
+      .WillOnce([&senders](const SenderSession*,
+                           SenderSession::ConfiguredSenders configured,
+                           capture_recommendations::Recommendations) {
+        senders = std::move(configured);
+      });
+  message_port_->ReceiveMessage(ConstructAnswerFromOffer(CastMode::kMirroring));
+  ASSERT_TRUE(senders.video_sender);
+
+  EnqueueFirstKeyFrame(*senders.video_sender);
+  clock_.Advance(std::chrono::seconds(12));
+
+  // Start an in-flight renegotiation OFFER (4-second reply timeout at t=16s)
+  // before the 15-second inactivity timeout fires at t=15s.
+  NegotiateMirroringWithValidConfigs();
+
+  EXPECT_CALL(client_,
+              OnError(session_.get(),
+                      CodeEquals(Error::Code::kSessionInactivityTimeout)));
+  clock_.Advance(std::chrono::seconds(3));
+  ::testing::Mock::VerifyAndClearExpectations(&client_);
+
+  // When the 4-second OFFER reply timeout fires at t=16s, it must not emit a
+  // spurious kAnswerTimeout error for the already-reset negotiation.
+  EXPECT_CALL(client_, OnError(_, _)).Times(0);
+  clock_.Advance(std::chrono::seconds(5));
+
+  senders.audio_sender.reset();
+  senders.video_sender.reset();
+}
+
+TEST_F(SenderSessionTest,
+       InactivityTimeoutDropsDataSessionWithoutOnDataSessionClosed) {
+  CreateSessionWithDataChannels();
+  NegotiateMirroringWithValidConfigs();
+  SenderSession::ConfiguredSenders senders;
+  std::unique_ptr<DataChannel> channel;
+  EXPECT_CALL(client_, OnNegotiated(session_.get(), _, _))
+      .WillOnce([&senders](const SenderSession*,
+                           SenderSession::ConfiguredSenders configured,
+                           capture_recommendations::Recommendations) {
+        senders = std::move(configured);
+      });
+  EXPECT_CALL(client_, OnDataSessionOpened(session_.get(), _))
+      .WillOnce([&channel](const SenderSession*, DataSession& data_session) {
+        auto channel_or_error = data_session.CreateDataChannel("label");
+        ASSERT_TRUE(channel_or_error.is_value());
+        channel = std::move(channel_or_error.value());
+      });
+  message_port_->ReceiveMessage(
+      ConstructAnswerFromOffer(CastMode::kMirroring, true));
+  task_runner_.RunTasksUntilIdle();
+  ASSERT_TRUE(senders.video_sender);
+  ASSERT_NE(channel, nullptr);
+  EXPECT_EQ(DataChannel::State::kOpen, channel->state());
+
+  EnqueueFirstKeyFrame(*senders.video_sender);
+
+  EXPECT_CALL(client_, OnDataSessionClosed(_, _)).Times(0);
+  EXPECT_CALL(client_,
+              OnError(session_.get(),
+                      CodeEquals(Error::Code::kSessionInactivityTimeout)));
+  clock_.Advance(kDefaultSessionInactivityTimeout);
+  task_runner_.RunTasksUntilIdle();
+
+  EXPECT_FALSE(web_transport_client_);
+  EXPECT_EQ(DataChannel::State::kClosed, channel->state());
+
+  senders.audio_sender.reset();
+  senders.video_sender.reset();
+}
+
+TEST_F(SenderSessionTest, DestroyingSendersDisarmsInactivityTimeout) {
+  NegotiateMirroringWithValidConfigs();
+  SenderSession::ConfiguredSenders senders;
+  EXPECT_CALL(client_, OnNegotiated(session_.get(), _, _))
+      .WillOnce([&senders](const SenderSession*,
+                           SenderSession::ConfiguredSenders configured,
+                           capture_recommendations::Recommendations) {
+        senders = std::move(configured);
+      });
+  message_port_->ReceiveMessage(ConstructAnswerFromOffer(CastMode::kMirroring));
+  ASSERT_TRUE(senders.video_sender);
+
+  EnqueueFirstKeyFrame(*senders.video_sender);
+  clock_.Advance(std::chrono::seconds(5));
+
+  // Tearing down the active Senders stops streaming and disarms the timeout.
+  senders.audio_sender.reset();
+  senders.video_sender.reset();
+  EXPECT_CALL(client_, OnError(_, _)).Times(0);
+  clock_.Advance(std::chrono::seconds(20));
+}
+
+TEST_F(SenderSessionTest, DestroyFromOnErrorDuringInactivityTimeoutIsSafe) {
+  NegotiateMirroringWithValidConfigs();
+  SenderSession::ConfiguredSenders senders;
+  EXPECT_CALL(client_, OnNegotiated(session_.get(), _, _))
+      .WillOnce([&senders](const SenderSession*,
+                           SenderSession::ConfiguredSenders configured,
+                           capture_recommendations::Recommendations) {
+        senders = std::move(configured);
+      });
+  message_port_->ReceiveMessage(ConstructAnswerFromOffer(CastMode::kMirroring));
+  ASSERT_TRUE(senders.video_sender);
+
+  EnqueueFirstKeyFrame(*senders.video_sender);
+
+  EXPECT_CALL(client_,
+              OnError(session_.get(),
+                      CodeEquals(Error::Code::kSessionInactivityTimeout)))
+      .WillOnce([this, &senders](const SenderSession*, const Error&) {
+        senders.audio_sender.reset();
+        senders.video_sender.reset();
+        session_.reset();
+      });
+  clock_.Advance(kDefaultSessionInactivityTimeout);
+  EXPECT_FALSE(session_);
+}
+
+TEST_F(SenderSessionTest, UsesConfiguredInactivityTimeout) {
+  SenderSession::Configuration config{IPAddress::kV4LoopbackAddress(),
+                                      client_,
+                                      environment_.get(),
+                                      message_port_.get(),
+                                      "sender-12345",
+                                      "receiver-12345",
+                                      /* use_android_rtp_hack */ true,
+                                      /* use_dscp */ true};
+  config.session_inactivity_timeout = std::chrono::seconds(30);
+  session_.reset();
+  session_ = std::make_unique<SenderSession>(std::move(config));
+
+  NegotiateMirroringWithValidConfigs();
+  SenderSession::ConfiguredSenders senders;
+  EXPECT_CALL(client_, OnNegotiated(session_.get(), _, _))
+      .WillOnce([&senders](const SenderSession*,
+                           SenderSession::ConfiguredSenders configured,
+                           capture_recommendations::Recommendations) {
+        senders = std::move(configured);
+      });
+  message_port_->ReceiveMessage(ConstructAnswerFromOffer(CastMode::kMirroring));
+  ASSERT_TRUE(senders.video_sender);
+
+  EnqueueFirstKeyFrame(*senders.video_sender);
+  clock_.Advance(std::chrono::seconds(30) - std::chrono::milliseconds(1));
+
+  EXPECT_CALL(client_,
+              OnError(session_.get(),
+                      CodeEquals(Error::Code::kSessionInactivityTimeout)));
+  clock_.Advance(std::chrono::milliseconds(1));
+
+  senders.audio_sender.reset();
+  senders.video_sender.reset();
+}
+
+TEST_F(SenderSessionTest,
+       IgnoresSupersededAnswerWhenRenegotiatingInsideOnError) {
+  NegotiateMirroringWithValidConfigs();
+  SenderSession::ConfiguredSenders senders;
+  EXPECT_CALL(client_, OnNegotiated(session_.get(), _, _))
+      .WillOnce([&senders](const SenderSession*,
+                           SenderSession::ConfiguredSenders configured,
+                           capture_recommendations::Recommendations) {
+        senders = std::move(configured);
+      });
+  message_port_->ReceiveMessage(ConstructAnswerFromOffer(CastMode::kMirroring));
+  ASSERT_TRUE(senders.video_sender);
+
+  EnqueueFirstKeyFrame(*senders.video_sender);
+  clock_.Advance(std::chrono::seconds(12));
+
+  // Start an in-flight renegotiation OFFER (seqNum 2) before timeout at t=15s.
+  NegotiateMirroringWithValidConfigs();
+  const std::string late_answer_for_offer_2 =
+      ConstructAnswerFromOffer(CastMode::kMirroring);
+
+  // Inside OnError(), immediately start a new OFFER (seqNum 3) so
+  // `current_negotiation_` is non-null with a newer sequence_number.
+  std::string valid_answer_for_offer_3;
+  EXPECT_CALL(client_,
+              OnError(session_.get(),
+                      CodeEquals(Error::Code::kSessionInactivityTimeout)))
+      .WillOnce([&](const SenderSession*, const Error&) {
+        NegotiateMirroringWithValidConfigs();
+        valid_answer_for_offer_3 =
+            ConstructAnswerFromOffer(CastMode::kMirroring);
+      });
+  clock_.Advance(std::chrono::seconds(3));
+  ::testing::Mock::VerifyAndClearExpectations(&client_);
+  ASSERT_FALSE(valid_answer_for_offer_3.empty());
+
+  // The late ANSWER for offer #2 must be ignored because its sequence_number
+  // does not match the active offer #3.
+  EXPECT_CALL(client_, OnNegotiated(_, _, _)).Times(0);
+  EXPECT_CALL(client_, OnError(_, _)).Times(0);
+  clock_.Advance(std::chrono::milliseconds(500));
+  message_port_->ReceiveMessage(late_answer_for_offer_2);
+  ::testing::Mock::VerifyAndClearExpectations(&client_);
+
+  // The ANSWER for offer #3 must still succeed.
+  EXPECT_CALL(client_, OnNegotiated(session_.get(), _, _))
+      .WillOnce([&senders](const SenderSession*,
+                           SenderSession::ConfiguredSenders configured,
+                           capture_recommendations::Recommendations) {
+        senders = std::move(configured);
+      });
+  message_port_->ReceiveMessage(valid_answer_for_offer_3);
+
+  senders.audio_sender.reset();
+  senders.video_sender.reset();
 }
 
 }  // namespace openscreen::cast

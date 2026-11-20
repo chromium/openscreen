@@ -55,6 +55,17 @@ void ReceiverPacketRouter::SendRtcpPacket(ByteView packet) {
                            PacketMetadata{});
 }
 
+void ReceiverPacketRouter::SetPacketActivityCallback(
+    PacketActivityCallback callback) {
+  on_packet_activity_ = std::move(callback);
+}
+
+void ReceiverPacketRouter::OnValidPacketReceived() {
+  if (on_packet_activity_) {
+    on_packet_activity_();
+  }
+}
+
 void ReceiverPacketRouter::OnReceivedPacket(const IPEndpoint& source,
                                             Clock::time_point arrival_time,
                                             std::vector<uint8_t> packet) {

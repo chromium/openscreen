@@ -264,4 +264,17 @@ TEST(ReceiverConstraintsTest, ReceiverConstraintsIsSupersetOf) {
   EXPECT_FALSE(second.IsSupersetOf(first));
 }
 
+TEST(ReceiverConstraintsTest, CopyPreservesSessionInactivityTimeout) {
+  ReceiverConstraints first;
+  EXPECT_EQ(first.session_inactivity_timeout, kDefaultSessionInactivityTimeout);
+
+  first.session_inactivity_timeout = std::chrono::seconds(120);
+  ReceiverConstraints copy(first);
+  EXPECT_EQ(copy.session_inactivity_timeout, std::chrono::seconds(120));
+
+  ReceiverConstraints assigned;
+  assigned = first;
+  EXPECT_EQ(assigned.session_inactivity_timeout, std::chrono::seconds(120));
+}
+
 }  // namespace openscreen::cast
