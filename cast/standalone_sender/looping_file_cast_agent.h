@@ -14,6 +14,7 @@
 #include "cast/common/channel/cast_message_handler.h"
 #include "cast/common/channel/cast_socket_message_port.h"
 #include "cast/common/channel/connection_namespace_handler.h"
+#include "cast/common/channel/heartbeat_namespace_handler.h"
 #include "cast/common/channel/virtual_connection_router.h"
 #include "cast/common/public/cast_socket.h"
 #include "cast/common/public/trust_store.h"
@@ -23,6 +24,7 @@
 #include "cast/standalone_sender/remoting_sender.h"
 #include "cast/streaming/public/environment.h"
 #include "cast/streaming/public/sender_session.h"
+#include "platform/api/time.h"
 #include "platform/base/error.h"
 #include "platform/base/interface_info.h"
 #include "platform/impl/task_runner.h"
@@ -91,15 +93,31 @@ class LoopingFileCastAgent final
       std::function<std::unique_ptr<Environment>(ClockNowFunctionPtr,
                                                  TaskRunner&,
                                                  const IPEndpoint&)>;
+  using FileSenderFactory = std::function<std::unique_ptr<FileSender>(
+      Environment&,
+      ConnectionSettings,
+      const SenderSession*,
+      SenderSession::ConfiguredSenders,
+      FileSender::ShutdownCallback)>;
+
+  // Optional injectable dependencies for customizing runtime behavior (e.g.
+  // packet-loss simulation or deterministic tests). Unset fields fall back to
+  // production defaults.
+  struct Dependencies {
+    EnvironmentFactory environment_factory;
+    FileSenderFactory file_sender_factory;
+    ClockNowFunctionPtr now_function = &Clock::now;
+  };
 
   // `shutdown_callback` is invoked after normal shutdown, whether initiated
-  // sender- or receiver-side; or, for any fatal error. `environment_factory`
-  // may be provided to inject a custom `Environment` (e.g. packet-loss
-  // simulation in tests); when empty, a default `Environment` is constructed.
+  // sender- or receiver-side; or, for any fatal error.
+  LoopingFileCastAgent(TaskRunner& task_runner,
+                       std::unique_ptr<TrustStore> cast_trust_store,
+                       ShutdownCallback shutdown_callback);
   LoopingFileCastAgent(TaskRunner& task_runner,
                        std::unique_ptr<TrustStore> cast_trust_store,
                        ShutdownCallback shutdown_callback,
-                       EnvironmentFactory environment_factory = {});
+                       Dependencies dependencies);
   ~LoopingFileCastAgent();
 
   // Connect to a Cast Receiver, and start the workflow to establish a
@@ -197,10 +215,13 @@ class LoopingFileCastAgent final
 
   // Member variables set as part of construction.
   TaskRunner& task_runner_;
+  const ClockNowFunctionPtr now_function_;
   ShutdownCallback shutdown_callback_;
-  EnvironmentFactory environment_factory_;
+  const EnvironmentFactory environment_factory_;
+  const FileSenderFactory file_sender_factory_;
   VirtualConnectionRouter router_;
   ConnectionNamespaceHandler connection_handler_;
+  HeartbeatNamespaceHandler heartbeat_handler_;
   SenderSocketFactory socket_factory_;
   std::unique_ptr<TlsConnectionFactory> connection_factory_;
   CastSocketMessagePort message_port_;

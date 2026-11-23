@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "cast/common/channel/connection_namespace_handler.h"
+#include "cast/common/channel/heartbeat_namespace_handler.h"
 #include "cast/common/channel/message_util.h"
 #include "cast/common/channel/proto/cast_channel.pb.h"
 #include "cast/common/channel/testing/fake_cast_socket.h"
@@ -431,6 +432,80 @@ TEST_F(VirtualConnectionRouterTest, HandlesConnectionMessagesAsSpecialCase) {
   EXPECT_EQ(kPlatformSenderId, message.source_id());
   EXPECT_EQ("alice", message.destination_id());
   EXPECT_EQ(kConnectionNamespace, message.namespace_());
+}
+
+TEST_F(VirtualConnectionRouterTest,
+       DispatchesHeartbeatMessagesToRegisteredHandler) {
+  class MockHeartbeatNamespaceHandler final : public HeartbeatNamespaceHandler {
+   public:
+    explicit MockHeartbeatNamespaceHandler(VirtualConnectionRouter& vc_router)
+        : HeartbeatNamespaceHandler(vc_router) {}
+    ~MockHeartbeatNamespaceHandler() final = default;
+    MOCK_METHOD(void,
+                OnMessage,
+                (VirtualConnectionRouter * router,
+                 CastSocket* socket,
+                 proto::CastMessage message),
+                (final));
+  };
+
+  MockCastMessageHandler alice;
+  local_router_.AddHandlerForLocalId("alice", &alice);
+
+  {
+    MockHeartbeatNamespaceHandler heartbeat_handler(local_router_);
+
+    // Unicast heartbeat to an arbitrary unregistered destination ID.
+    CastMessage transport_ping =
+        MakeSimpleUTF8Message(kHeartbeatNamespace, R"({"type":"PING"})");
+    transport_ping.set_source_id("Tr@n$p0rt-0");
+    transport_ping.set_destination_id("Tr@n$p0rt-0");
+
+    CastMessage received_transport_ping;
+    EXPECT_CALL(heartbeat_handler,
+                OnMessage(&local_router_, local_socket_.get(), _))
+        .WillOnce(SaveArg<2>(&received_transport_ping));
+    EXPECT_CALL(alice, OnMessage(_, _, _)).Times(0);
+    local_router_.OnMessage(local_socket_, transport_ping);
+    EXPECT_EQ("Tr@n$p0rt-0", received_transport_ping.destination_id());
+
+    // Broadcast heartbeat goes directly to the heartbeat handler, not
+    // endpoints.
+    CastMessage broadcast_ping =
+        MakeSimpleUTF8Message(kHeartbeatNamespace, R"({"type":"PING"})");
+    broadcast_ping.set_source_id("Tr@n$p0rt-0");
+    broadcast_ping.set_destination_id(kBroadcastId);
+
+    CastMessage received_broadcast_ping;
+    EXPECT_CALL(heartbeat_handler,
+                OnMessage(&local_router_, local_socket_.get(), _))
+        .WillOnce(SaveArg<2>(&received_broadcast_ping));
+    EXPECT_CALL(alice, OnMessage(_, _, _)).Times(0);
+    local_router_.OnMessage(local_socket_, broadcast_ping);
+    EXPECT_EQ(kBroadcastId, received_broadcast_ping.destination_id());
+  }
+
+  // Once the heartbeat handler is destroyed, heartbeat messages fall back to
+  // normal endpoint routing.
+  CastMessage fallback_ping =
+      MakeSimpleUTF8Message(kHeartbeatNamespace, R"({"type":"PING"})");
+  fallback_ping.set_source_id(kPlatformSenderId);
+  fallback_ping.set_destination_id("alice");
+
+  EXPECT_CALL(alice, OnMessage(&local_router_, local_socket_.get(), _))
+      .Times(1);
+  local_router_.OnMessage(local_socket_, fallback_ping);
+
+  CastMessage fallback_broadcast =
+      MakeSimpleUTF8Message(kHeartbeatNamespace, R"({"type":"PING"})");
+  fallback_broadcast.set_source_id(kPlatformSenderId);
+  fallback_broadcast.set_destination_id(kBroadcastId);
+
+  EXPECT_CALL(alice, OnMessage(&local_router_, local_socket_.get(), _))
+      .Times(1);
+  local_router_.OnMessage(local_socket_, fallback_broadcast);
+
+  local_router_.RemoveHandlerForLocalId("alice");
 }
 
 TEST_F(VirtualConnectionRouterTest, SendLargeMessageFailsOnOldProtocol) {

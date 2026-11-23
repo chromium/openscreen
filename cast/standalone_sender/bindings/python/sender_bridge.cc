@@ -167,7 +167,8 @@ bool CastSenderBridge::StreamVideo(const StreamConfig& config, bool is_debug) {
       }
       cast_agent_ = std::make_unique<LoopingFileCastAgent>(
           *task_runner_, std::move(store), [this] { OnAgentShutdown(); },
-          std::move(env_factory));
+          LoopingFileCastAgent::Dependencies{.environment_factory =
+                                                 std::move(env_factory)});
       cast_agent_->Connect(settings);
     });
   }

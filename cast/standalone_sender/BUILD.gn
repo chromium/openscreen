@@ -154,21 +154,26 @@ if (!build_with_chromium) {
   openscreen_source_set("unittests") {
     testonly = true
     visibility += [ "../..:openscreen_unittests_all" ]
-    sources = [ "testing/video_packet_dropper_unittest.cc" ]
+    sources = [
+      "looping_file_cast_agent_unittest.cc",
+      "testing/fake_sender.h",
+      "testing/video_packet_dropper_unittest.cc",
+    ]
     deps = [
       ":cast_sender_core",
       ":test_helpers",
       "../../platform",
       "../../platform:test",
+      "../../third_party/googletest:gmock",
       "../../third_party/googletest:gtest",
       "../common:public",
+      "../common:test_helpers",
       "../streaming:common",
     ]
     if (have_external_libs && have_ffmpeg) {
       sources += [
         "looping_file_sender_unittest.cc",
         "streaming_ffmpeg_encoder_unittest.cc",
-        "testing/fake_sender.h",
       ]
     }
   }

@@ -22,6 +22,7 @@ namespace openscreen::cast {
 
 class CastMessageHandler;
 class ConnectionNamespaceHandler;
+class HeartbeatNamespaceHandler;
 
 // Handles CastSockets by routing received messages to appropriate message
 // handlers based on the VirtualConnection's local ID and sending messages over
@@ -131,9 +132,14 @@ class VirtualConnectionRouter final : public CastSocket::Client {
 
  protected:
   friend class ConnectionNamespaceHandler;
+  friend class HeartbeatNamespaceHandler;
 
   void set_connection_namespace_handler(ConnectionNamespaceHandler* handler) {
     connection_handler_ = handler;
+  }
+
+  void set_heartbeat_namespace_handler(HeartbeatNamespaceHandler* handler) {
+    heartbeat_handler_ = handler;
   }
 
  private:
@@ -151,6 +157,7 @@ class VirtualConnectionRouter final : public CastSocket::Client {
   };
 
   raw_ptr<ConnectionNamespaceHandler> connection_handler_ = nullptr;
+  raw_ptr<HeartbeatNamespaceHandler> heartbeat_handler_ = nullptr;
 
   MessageReassembler reassembler_;
 

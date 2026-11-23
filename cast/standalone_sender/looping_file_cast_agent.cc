@@ -33,12 +33,35 @@ using DeviceMediaPolicy = SenderSocketFactory::DeviceMediaPolicy;
 LoopingFileCastAgent::LoopingFileCastAgent(
     TaskRunner& task_runner,
     std::unique_ptr<TrustStore> cast_trust_store,
+    ShutdownCallback shutdown_callback)
+    : LoopingFileCastAgent(task_runner,
+                           std::move(cast_trust_store),
+                           std::move(shutdown_callback),
+                           Dependencies{}) {}
+
+LoopingFileCastAgent::LoopingFileCastAgent(
+    TaskRunner& task_runner,
+    std::unique_ptr<TrustStore> cast_trust_store,
     ShutdownCallback shutdown_callback,
-    EnvironmentFactory environment_factory)
+    Dependencies dependencies)
     : task_runner_(task_runner),
+      now_function_(dependencies.now_function ? dependencies.now_function
+                                              : &Clock::now),
       shutdown_callback_(std::move(shutdown_callback)),
-      environment_factory_(std::move(environment_factory)),
+      environment_factory_(
+          dependencies.environment_factory
+              ? std::move(dependencies.environment_factory)
+              : [](ClockNowFunctionPtr now_fn,
+                   TaskRunner& runner,
+                   const IPEndpoint& endpoint) {
+                  return std::make_unique<Environment>(now_fn, runner,
+                                                       endpoint);
+                }),
+      file_sender_factory_(dependencies.file_sender_factory
+                               ? std::move(dependencies.file_sender_factory)
+                               : &FileSender::Create),
       connection_handler_(router_, *this),
+      heartbeat_handler_(router_),
       socket_factory_(*this,
                       task_runner_,
                       std::move(cast_trust_store),
@@ -46,7 +69,7 @@ LoopingFileCastAgent::LoopingFileCastAgent(
       connection_factory_(
           TlsConnectionFactory::CreateFactory(socket_factory_, task_runner_)),
       message_port_(router_),
-      stop_ack_timeout_(&Clock::now, task_runner_) {
+      stop_ack_timeout_(now_function_, task_runner_) {
   router_.AddHandlerForLocalId(kPlatformSenderId, this);
   socket_factory_.set_factory(connection_factory_.get());
 }
@@ -55,6 +78,7 @@ LoopingFileCastAgent::~LoopingFileCastAgent() {
   // Best-effort: if a session is active, make one immediate attempt to tell
   // the receiver to stop it, but don't wait around for confirmation.
   RequestStop();
+  router_.RemoveHandlerForLocalId(kPlatformSenderId);
 }
 
 void LoopingFileCastAgent::Connect(ConnectionSettings settings) {
@@ -165,6 +189,7 @@ void LoopingFileCastAgent::OnMessage(VirtualConnectionRouter* router,
       message_port_.GetSocketId() == ToCastSocketId(socket)) {
     if (message.payload_type() != proto::CastMessage::STRING) {
       OSP_DLOG_WARN << ": received an unsupported BINARY type message.";
+      return;
     }
 
     const ErrorOr<json::Value> payload = json::Parse(GetPayload(message));
@@ -299,8 +324,10 @@ void LoopingFileCastAgent::OnRemoteMessagingOpened(bool success) {
 }
 
 void LoopingFileCastAgent::OnReceiverMessagingOpened(bool success) {
-  // We established a platform connection and now need to launch.
-  OSP_CHECK(platform_remote_connection_);
+  if (!platform_remote_connection_) {
+    return;  // Shutdown() was called in the meantime.
+  }
+
   OSP_CHECK(!remote_connection_);
   if (!success) {
     OSP_LOG_INFO << "Failed to establish messaging to the Cast Receiver.";
@@ -322,12 +349,8 @@ void LoopingFileCastAgent::CreateAndStartSession() {
   TRACE_DEFAULT_SCOPED(TraceCategory::kStandaloneSender);
 
   OSP_CHECK(remote_connection_.has_value());
-  // Use the custom environment factory when set, or create a default one.
   environment_ =
-      environment_factory_
-          ? environment_factory_(&Clock::now, task_runner_, IPEndpoint{})
-          : std::make_unique<Environment>(&Clock::now, task_runner_,
-                                          IPEndpoint{});
+      environment_factory_(now_function_, task_runner_, IPEndpoint{});
   OSP_CHECK(environment_);
 
   SenderSession::Configuration config{
@@ -490,7 +513,7 @@ void LoopingFileCastAgent::OnPlaybackRateChange(double rate) {
 
 void LoopingFileCastAgent::StartFileSender() {
   OSP_CHECK(current_negotiation_);
-  file_sender_ = FileSender::Create(
+  file_sender_ = file_sender_factory_(
       *environment_, connection_settings_.value(), current_session_.get(),
       std::move(*current_negotiation_), [this]() { shutdown_callback_(); });
   current_negotiation_.reset();
@@ -550,8 +573,7 @@ void LoopingFileCastAgent::Shutdown() {
 
   wake_lock_.reset();
 
-  if (shutdown_callback_) {
-    const ShutdownCallback callback = std::move(shutdown_callback_);
+  if (auto callback = std::exchange(shutdown_callback_, nullptr)) {
     callback();
   }
 }

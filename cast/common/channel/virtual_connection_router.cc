@@ -10,6 +10,7 @@
 
 #include "cast/common/channel/cast_message_handler.h"
 #include "cast/common/channel/connection_namespace_handler.h"
+#include "cast/common/channel/heartbeat_namespace_handler.h"
 #include "cast/common/channel/message_util.h"
 #include "cast/common/channel/proto/cast_channel.pb.h"
 #include "util/osp_logging.h"
@@ -287,6 +288,11 @@ void VirtualConnectionRouter::OnMessage(CastSocket* socket,
   }
 
   CastMessage reassembled = std::move(reassembled_or_error.value().value());
+  if (reassembled.namespace_() == kHeartbeatNamespace && heartbeat_handler_) {
+    heartbeat_handler_->OnMessage(this, socket, std::move(reassembled));
+    return;
+  }
+
   const std::string& local_id = reassembled.destination_id();
   if (local_id == kBroadcastId) {
     for (const auto& entry : endpoints_) {
