@@ -222,4 +222,13 @@ TEST_F(ConnectionNamespaceHandlerTest, CloseUnknown) {
       VirtualConnection{receiver_id_, sender_id_, socket_->socket_id()}));
 }
 
+TEST_F(ConnectionNamespaceHandlerTest, ConnectMessageUsesSdkTypeKey) {
+  CastMessage connect = MakeConnectMessage(sender_id_, receiver_id_);
+  json::Value parsed = ParseConnectionMessage(connect);
+  ASSERT_TRUE(parsed.isMember(kMessageKeySenderInfo));
+  const json::Value& sender_info = parsed[kMessageKeySenderInfo];
+  EXPECT_TRUE(sender_info.isMember("sdkType"));
+  EXPECT_FALSE(sender_info.isMember("skdType"));
+}
+
 }  // namespace openscreen::cast

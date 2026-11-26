@@ -267,6 +267,14 @@ TEST_F(CastAuthUtilTest, VerifyBadPeerCert) {
   EXPECT_EQ(Error::Code::kCastV2SignedBlobsMismatch, result.error().code());
 }
 
+TEST_F(CastAuthUtilTest, CreateGeneratesFreshNonces) {
+  AuthContext first = AuthContext::Create();
+  AuthContext second = AuthContext::Create();
+  EXPECT_EQ(first.nonce().size(), 16u);
+  EXPECT_EQ(second.nonce().size(), 16u);
+  EXPECT_NE(first.nonce(), second.nonce());
+}
+
 TEST_F(CastAuthUtilTest, VerifySenderNonceMatch) {
   AuthContext context = AuthContext::Create();
   const Error result = context.VerifySenderNonce(context.nonce(), true);

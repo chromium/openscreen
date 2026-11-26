@@ -80,7 +80,7 @@ inline constexpr char kMessageKeyConnectionType[] = "connectionType";
 inline constexpr char kMessageKeyUserAgent[] = "userAgent";
 inline constexpr char kMessageKeyOrigin[] = "origin";
 inline constexpr char kMessageKeyPlatform[] = "platform";
-inline constexpr char kMessageKeySdkType[] = "skdType";
+inline constexpr char kMessageKeySdkType[] = "sdkType";
 inline constexpr char kMessageKeySenderInfo[] = "senderInfo";
 inline constexpr char kMessageKeyVersion[] = "version";
 

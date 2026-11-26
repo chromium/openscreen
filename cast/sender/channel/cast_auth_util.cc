@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <string>
 
 #include "cast/common/certificate/cast_cert_validator.h"
 #include "cast/common/certificate/cast_crl.h"
@@ -19,7 +20,6 @@
 #include "platform/base/error.h"
 #include "util/osp_logging.h"
 #include "util/string_util.h"
-#include "util/no_destructor.h"
 
 namespace openscreen::cast {
 
@@ -37,9 +37,6 @@ constexpr int kMaxSelfSignedCertLifetimeInDays = 4;
 
 // The size of the nonce challenge in bytes.
 constexpr int kNonceSizeInBytes = 16;
-
-// The number of hours after which a nonce is regenerated.
-constexpr int kNonceExpirationTimeInHours = 24;
 
 // Extracts an embedded DeviceAuthMessage payload from an auth challenge reply
 // message.
@@ -70,42 +67,6 @@ Error ParseAuthMessage(const CastMessage& challenge_reply,
   }
   return Error::None();
 }
-
-class CastNonce {
- public:
-  static CastNonce* GetInstance() {
-    static openscreen::NoDestructor<CastNonce> cast_nonce;
-    return cast_nonce.get();
-  }
-
-  static const std::string& Get() {
-    GetInstance()->EnsureNonceTimely();
-    return GetInstance()->nonce_;
-  }
-
-  CastNonce() : nonce_(kNonceSizeInBytes, 0) { GenerateNonce(); }
-
- private:
-  void GenerateNonce() {
-    OSP_CHECK_EQ(
-        RAND_bytes(reinterpret_cast<uint8_t*>(&nonce_[0]), kNonceSizeInBytes),
-        1);
-    nonce_generation_time_ = GetWallTimeSinceUnixEpoch();
-  }
-
-  void EnsureNonceTimely() {
-    if (GetWallTimeSinceUnixEpoch() >
-        (nonce_generation_time_ +
-         std::chrono::hours(kNonceExpirationTimeInHours))) {
-      GenerateNonce();
-    }
-  }
-
-  // The nonce challenge to send to the Cast receiver.
-  // The nonce is updated daily.
-  std::string nonce_;
-  std::chrono::seconds nonce_generation_time_;
-};
 
 // Maps an error from certificate verification to an error reported to the
 // library client.  If crl_required is set to false, all revocation related
@@ -183,7 +144,11 @@ Error VerifyAndMapDigestAlgorithm(HashAlgorithm response_digest_algorithm,
 
 // static
 AuthContext AuthContext::Create() {
-  return AuthContext(CastNonce::Get());
+  std::string nonce(kNonceSizeInBytes, 0);
+  OSP_CHECK_EQ(
+      RAND_bytes(reinterpret_cast<uint8_t*>(nonce.data()), kNonceSizeInBytes),
+      1);
+  return AuthContext(nonce);
 }
 
 // static
