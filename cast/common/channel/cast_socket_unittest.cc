@@ -4,6 +4,7 @@
 
 #include "cast/common/public/cast_socket.h"
 
+#include <algorithm>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -87,6 +88,7 @@ TEST_F(CastSocketTest, ReadCompleteMessage) {
 
 TEST_F(CastSocketTest, ReadChunkedMessage) {
   const uint8_t* data = frame_serial_.data();
+  EXPECT_CALL(mock_client(), OnError(_, _)).Times(0);
   EXPECT_CALL(mock_client(), OnMessage(_, _)).Times(0);
   connection().OnRead(std::vector<uint8_t>(data, data + 10));
 
@@ -168,6 +170,36 @@ TEST_F(CastSocketTest, StopsReadingIfDestroyedDuringOnMessage) {
       .WillOnce([&socket](CastSocket*, CastMessage) { socket.reset(); });
   connection->OnRead(std::move(two_messages));
   EXPECT_FALSE(socket);
+}
+
+TEST_F(CastSocketTest, ReportsFatalErrorOnInvalidMessageHeader) {
+  EXPECT_CALL(mock_client(), OnMessage(_, _)).Times(0);
+  EXPECT_CALL(mock_client(), OnError(&socket(), _))
+      .WillOnce([](CastSocket*, const Error& error) {
+        EXPECT_EQ(error.code(), Error::Code::kCastV2InvalidMessage);
+      });
+
+  // Zero-length body header is invalid.
+  connection().OnRead({0, 0, 0, 0});
+
+  // Socket is now in error state; further sends fail and further reads are
+  // ignored without firing OnError or OnMessage again.
+  EXPECT_EQ(socket().Send(message_).code(), Error::Code::kSocketClosedFailure);
+  connection().OnRead(frame_serial_);
+}
+
+TEST_F(CastSocketTest, ReportsFatalErrorOnCorruptProtobufBody) {
+  std::vector<uint8_t> corrupt = frame_serial_;
+  std::fill(corrupt.begin() + 4, corrupt.end(), 'x');
+
+  EXPECT_CALL(mock_client(), OnMessage(_, _)).Times(0);
+  EXPECT_CALL(mock_client(), OnError(&socket(), _))
+      .WillOnce([](CastSocket*, const Error& error) {
+        EXPECT_EQ(error.code(), Error::Code::kCastV2InvalidMessage);
+      });
+
+  connection().OnRead(std::move(corrupt));
+  EXPECT_EQ(socket().Send(message_).code(), Error::Code::kSocketClosedFailure);
 }
 
 TEST_F(CastSocketTest, SanitizedAddress) {

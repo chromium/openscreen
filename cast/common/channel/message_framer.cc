@@ -43,7 +43,7 @@ ErrorOr<DeserializeResult> TryDeserialize(ByteView input) {
   }
 
   const uint32_t message_size = ReadBigEndian<uint32_t>(input);
-  if (message_size > kMaxBodySize) {
+  if (message_size > kMaxBodySize || message_size == 0) {
     return Error::Code::kCastV2InvalidMessage;
   }
 

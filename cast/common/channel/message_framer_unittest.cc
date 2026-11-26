@@ -126,6 +126,15 @@ TEST_F(CastFramerTest, TestTryDeserializeIllegalLargeMessage2) {
   EXPECT_EQ(Error::Code::kCastV2InvalidMessage, result.error().code());
 }
 
+TEST_F(CastFramerTest, TestTryDeserializeZeroLengthMessage) {
+  std::vector<uint8_t> zero_header = {0, 0, 0, 0};
+  WriteToBuffer(zero_header);
+
+  ErrorOr<DeserializeResult> result = TryDeserialize(GetSpan(4));
+  ASSERT_FALSE(result);
+  EXPECT_EQ(Error::Code::kCastV2InvalidMessage, result.error().code());
+}
+
 TEST_F(CastFramerTest, TestUnparsableBodyProto) {
   // Message header is OK, but the body is replaced with "x"es.
   std::vector<uint8_t> mangled_cast_message = cast_message_serial_;

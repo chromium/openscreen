@@ -68,17 +68,25 @@ void CastSocket::OnError(Connection* connection, const Error& error) {
 }
 
 void CastSocket::OnRead(Connection* connection, std::vector<uint8_t> block) {
+  if (state_ == State::kError) {
+    return;
+  }
   read_buffer_.insert(read_buffer_.end(), block.begin(), block.end());
   // NOTE: Read as many messages as possible out of `read_buffer_` since we only
   // get one callback opportunity for this.
   const WeakPtr<CastSocket> self = GetWeakPtr();
   do {
     ErrorOr<DeserializeResult> message_or_error =
-        message_serialization::TryDeserialize(
-            ByteBuffer(&read_buffer_[0], read_buffer_.size()));
+        message_serialization::TryDeserialize(read_buffer_);
     if (!message_or_error) {
+      if (message_or_error.error().code() == Error::Code::kInsufficientBuffer) {
+        return;
+      }
       OSP_DLOG_ERROR << __func__ << ": failed to deserialize a message. "
                      << message_or_error.error();
+      read_buffer_.clear();
+      state_ = State::kError;
+      client_->OnError(this, message_or_error.error());
       return;
     }
     OSP_VLOG << __func__ << ": read a message. "
