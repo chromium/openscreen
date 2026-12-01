@@ -11,9 +11,11 @@ prioritize traffic, which is useful for latency-sensitive applications like
 video streaming.
 
 The Open Screen Library supports setting DSCP values on RTP and RTCP packets for
-Cast Streaming sessions. This is based on recommendations from [RFC
-8837](https://datatracker.ietf.org/doc/html/rfc8837), where video streams are
-marked with `AF41` and audio-only streams with `EF`.
+Cast Streaming sessions. Every stream is marked with `AF41`, including in
+audio-only sessions. [RFC 8837](https://datatracker.ietf.org/doc/html/rfc8837)
+suggests `EF` for audio, but Wi-Fi maps `EF` to the voice access category,
+which costs much more airtime on busy networks. Cast Streaming almost always
+runs over Wi-Fi, so libcast uses `AF41` everywhere.
 
 DSCP may improve performance in some network environments, as long as the DSCP
 field is not stripped by the operating system or router. This is in line with

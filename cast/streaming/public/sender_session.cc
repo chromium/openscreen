@@ -65,23 +65,13 @@ const Error& InvalidInputError() {
   return *kError;
 }
 
-// Returns DSCP suggestions based on Table 1 in RFC 8837.
+// The DSCP value offered for every stream. RFC 8837 suggests AF41 for
+// interactive video and EF for audio, but EF maps to the Wi-Fi voice access
+// category, which is costly in airtime on busy networks. Since Cast Streaming
+// almost always runs over Wi-Fi, use AF41 for all streams, which also matches
+// Chrome's original Cast Streaming transport.
 // https://datatracker.ietf.org/doc/html/rfc8837#name-dscp-mappings
-UdpSocket::DscpMode GetDscpSuggestion(bool has_audio, bool has_video) {
-  if (has_video) {
-    // Whether or not we have audio, use Assured Forwarding with
-    // lowest level drop precedence (AF1).
-    return UdpSocket::DscpMode::kAF41;
-  } else if (has_audio) {
-    // If this is an audio only session, the spec indicates that Expedited
-    // Forwarding (EF) should be used.
-    return UdpSocket::DscpMode::kEF;
-  }
-
-  // No audio or video means no session, which means this function should not be
-  // called.
-  OSP_NOTREACHED();
-}
+constexpr UdpSocket::DscpMode kDscpMode = UdpSocket::DscpMode::kAF41;
 
 std::optional<int> ToWire(std::optional<UdpSocket::DscpMode> mode) {
   if (mode) {
@@ -166,11 +156,9 @@ Offer CreateMirroringOffer(std::span<const AudioCaptureConfig> audio_configs,
   Offer offer;
   offer.cast_mode = CastMode::kMirroring;
 
-  const bool has_audio = !audio_configs.empty();
-  const bool has_video = !video_configs.empty();
   std::optional<UdpSocket::DscpMode> dscp_mode;
   if (options.enable_dscp) {
-    dscp_mode = GetDscpSuggestion(has_audio, has_video);
+    dscp_mode = kDscpMode;
   }
 
   // NOTE here: IDs will always follow the pattern:
@@ -197,7 +185,7 @@ Offer CreateRemotingOffer(const AudioCaptureConfig& audio_config,
 
   std::optional<UdpSocket::DscpMode> dscp_mode;
   if (options.enable_dscp) {
-    dscp_mode = GetDscpSuggestion(true, true);
+    dscp_mode = kDscpMode;
   }
 
   AudioStream audio_stream =

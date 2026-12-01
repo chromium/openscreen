@@ -1048,6 +1048,43 @@ TEST_F(SenderSessionTest, SendsOfferWithDscp) {
             video_stream["receiverRtcpDscp"].asInt());
 }
 
+TEST_F(SenderSessionTest, SendsAudioOnlyOfferWithAf41Dscp) {
+  // Tear down the default session before attempting to do a custom one here.
+  session_.reset();
+  message_port_ = std::make_unique<SimpleMessagePort>("receiver-12345");
+  environment_ = MakeEnvironment();
+
+  SenderSession::Configuration config{
+      IPAddress::kV4LoopbackAddress(),
+      client_,
+      environment_.get(),
+      message_port_.get(),
+      "sender-12345",
+      "receiver-12345",
+      true,  // use_android_rtp_hack
+      true   // enable_dscp
+  };
+  session_ = std::make_unique<SenderSession>(std::move(config));
+
+  session_->Negotiate(
+      std::vector<AudioCaptureConfig>{GetAudioCaptureConfigValid()},
+      std::vector<VideoCaptureConfig>{});
+
+  const auto& messages = message_port_->posted_messages();
+  ASSERT_EQ(1u, messages.size());
+
+  auto message_body = json::Parse(messages[0]);
+  ASSERT_TRUE(message_body.is_value());
+  const json::Value offer = std::move(message_body.value());
+  const json::Value& streams = offer["offer"]["supportedStreams"];
+  ASSERT_TRUE(streams.isArray());
+  ASSERT_EQ(1u, streams.size());
+
+  // Audio-only sessions also use AF41 rather than EF.
+  EXPECT_EQ(static_cast<int>(UdpSocket::DscpMode::kAF41),
+            streams[0]["receiverRtcpDscp"].asInt());
+}
+
 TEST_F(SenderSessionTest, InputEventsOptIn) {
   // Opt-in using SetInputCallback.
   session_->SetInputCallback([](InputMessage message) {});
