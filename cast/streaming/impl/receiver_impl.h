@@ -104,14 +104,18 @@ class ReceiverImpl : public Receiver,
   // reception of one or more additional frames, to reply to a Sender Report, or
   // to request re-transmits. Calling this also schedules additional RTCP
   // packets to be sent periodically for the life of this Receiver.
-  void SendRtcp();
+  // `is_periodic_ack` is true when `rtcp_alarm_` sends a periodic ACK (see
+  // kAudioAckInterval), which does not count against the kNackFeedbackInterval
+  // rate limit unless it carries NACKs.
+  void SendRtcp(bool is_periodic_ack = false);
 
   // Ensures `rtcp_alarm_` is scheduled to send NACK/ACK feedback no later than
-  // `std::max(last_rtcp_send_time_, reference_time) + kNackFeedbackInterval`.
+  // `std::max(last_feedback_send_time_, reference_time) +
+  // kNackFeedbackInterval`.
   // `rtcp_alarm_` holds at most one pending task, so rescheduling replaces any
   // later timer (such as the 500 ms `kRtcpReportInterval` keepalive) without
-  // queuing duplicate RTCP packets, and is a no-op if an RTCP packet is already
-  // scheduled at or before the target time.
+  // queuing duplicate RTCP packets. If an RTCP packet is already scheduled at
+  // or before the target time, that packet carries the feedback instead.
   void ScheduleNackFeedback(Clock::time_point reference_time);
 
   // Helpers to map the given `frame_id` to the element in the `pending_frames_`
@@ -176,8 +180,15 @@ class ReceiverImpl : public Receiver,
   // Not scheduled until after this Receiver has processed the first packet from
   // the Sender.
   Alarm rtcp_alarm_;
-  Clock::time_point last_rtcp_send_time_ = Clock::time_point::min();
   Clock::time_point next_rtcp_send_time_ = Clock::time_point::max();
+  // When the last RTCP packet other than a periodic ACK without NACKs was sent.
+  // NACK and re-ACK feedback is rate-limited against this, so that periodic
+  // ACKs sent into an outage do not delay the first feedback after it.
+  Clock::time_point last_feedback_send_time_ = Clock::time_point::min();
+
+  // When the last valid RTP packet arrived, or Clock::time_point::min() if none
+  // has. An audio Receiver sends periodic ACKs until kPeriodicAckWindow after.
+  Clock::time_point last_rtp_packet_arrival_time_ = Clock::time_point::min();
 
   // The last Sender Report received and when the packet containing it had
   // arrived. This contains lip-sync timestamps used as part of the calculation
@@ -257,6 +268,17 @@ class ReceiverImpl : public Receiver,
   // TODO(jophba): This should be a function of the current target playout
   // delay, similar to the Sender's kickstart interval logic.
   static constexpr milliseconds kNackFeedbackInterval = milliseconds(30);
+
+  // The interval between the periodic ACKs that an audio Receiver sends while
+  // packets are arriving, when no frames are incomplete, as legacy Cast
+  // receivers do. A Sender that holds new frames while too many are unACKed
+  // then recovers from a lost ACK within this interval, without having to
+  // re-send a packet first.
+  static constexpr milliseconds kAudioAckInterval = milliseconds(30);
+
+  // How long after the last RTP packet an audio Receiver keeps sending periodic
+  // ACKs before it falls back to the kRtcpReportInterval keepalive.
+  static constexpr milliseconds kPeriodicAckWindow = milliseconds(1000);
 };
 
 }  // namespace openscreen::cast

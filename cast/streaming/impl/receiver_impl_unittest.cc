@@ -94,6 +94,10 @@ static_assert(kRoundTripNetworkDelay < kTargetPlayoutDelay &&
 // Mirrors ReceiverImpl::kNackFeedbackInterval.
 constexpr milliseconds kNackFeedbackInterval(30);
 
+// Mirror ReceiverImpl::kAudioAckInterval and ReceiverImpl::kPeriodicAckWindow.
+constexpr milliseconds kAudioAckInterval(30);
+constexpr milliseconds kPeriodicAckWindow(1000);
+
 // An EncodedFrame for unit testing, one of a sequence of simulated frames, each
 // of 10 ms duration. The first frame will be a key frame; and any later frames
 // will be non-key, dependent on the prior frame. Frame 5 (the 6th frame in the
@@ -1246,6 +1250,14 @@ TEST_F(ReceiverTest, ReAcksPromptlyWhenPacketArrivesForConsumedFrame) {
   }
   ConsumeAndVerifyFrames(0, 2, start_time);
 
+  // Wait past the periodic ACK window so the Receiver is back on the
+  // kRtcpReportInterval keepalive.
+  EXPECT_CALL(*sender(),
+              OnReceiverCheckpoint(FrameId::first() + 2, kTargetPlayoutDelay))
+      .Times(testing::AtLeast(1));
+  AdvanceClockAndRunTasks(kPeriodicAckWindow + kAudioAckInterval);
+  testing::Mock::VerifyAndClearExpectations(sender());
+
   // No RTCP packets are expected for a while, well short of the keepalive.
   EXPECT_CALL(*sender(), OnReceiverCheckpoint(_, _)).Times(0);
   AdvanceClockAndRunTasks(kRtcpReportInterval / 4);
@@ -1257,7 +1269,7 @@ TEST_F(ReceiverTest, ReAcksPromptlyWhenPacketArrivesForConsumedFrame) {
       .Times(1);
   sender()->SetFrameBeingSent(SimulatedFrame(start_time, 1));
   sender()->SendRtpPackets({FramePacketId{0}});
-  AdvanceClockAndRunTasks(kRoundTripNetworkDelay + kNackFeedbackInterval);
+  AdvanceClockAndRunTasks(kRoundTripNetworkDelay);
   testing::Mock::VerifyAndClearExpectations(sender());
 }
 
@@ -1272,6 +1284,14 @@ TEST_F(ReceiverTest, ReAcksPromptlyOnRedundantPacketForLatestCompleteFrame) {
     ReceiveFrame(i, start_time, kTargetPlayoutDelay, kRoundTripNetworkDelay);
   }
 
+  // Wait past the periodic ACK window so the Receiver is back on the
+  // kRtcpReportInterval keepalive.
+  EXPECT_CALL(*sender(),
+              OnReceiverCheckpoint(FrameId::first() + 2, kTargetPlayoutDelay))
+      .Times(testing::AtLeast(1));
+  AdvanceClockAndRunTasks(kPeriodicAckWindow + kAudioAckInterval);
+  testing::Mock::VerifyAndClearExpectations(sender());
+
   EXPECT_CALL(*sender(), OnReceiverCheckpoint(_, _)).Times(0);
   AdvanceClockAndRunTasks(kRtcpReportInterval / 4);
   testing::Mock::VerifyAndClearExpectations(sender());
@@ -1282,13 +1302,14 @@ TEST_F(ReceiverTest, ReAcksPromptlyOnRedundantPacketForLatestCompleteFrame) {
       .Times(1);
   sender()->SetFrameBeingSent(SimulatedFrame(start_time, 2));
   sender()->SendRtpPackets({sender()->GetAllPacketIds().back()});
-  AdvanceClockAndRunTasks(kRoundTripNetworkDelay + kNackFeedbackInterval);
+  AdvanceClockAndRunTasks(kRoundTripNetworkDelay);
   testing::Mock::VerifyAndClearExpectations(sender());
 }
 
-// Tests that a burst of packets for already-ACKed frames produces at most one
-// RTCP packet per kNackFeedbackInterval, and that the Receiver returns to the
-// kRtcpReportInterval keepalive once the burst ends.
+// Tests that a burst of packets for already-ACKed frames keeps re-ACKs and
+// periodic ACKs bounded (at most one of each per kNackFeedbackInterval), and
+// that the Receiver returns to the kRtcpReportInterval keepalive once the
+// periodic ACK window expires after the burst ends.
 TEST_F(ReceiverTest, RateLimitsReAcksForBurstOfPacketsForAckedFrames) {
   ConstructReceiver({.stream_type = StreamType::kAudio});
   const Clock::time_point start_time = FakeClock::now();
@@ -1297,6 +1318,13 @@ TEST_F(ReceiverTest, RateLimitsReAcksForBurstOfPacketsForAckedFrames) {
     ReceiveFrame(i, start_time, kTargetPlayoutDelay, kRoundTripNetworkDelay);
   }
   ConsumeAndVerifyFrames(0, 2, start_time);
+
+  // Wait past the periodic ACK window so the burst starts from keepalive.
+  EXPECT_CALL(*sender(),
+              OnReceiverCheckpoint(FrameId::first() + 2, kTargetPlayoutDelay))
+      .Times(testing::AtLeast(1));
+  AdvanceClockAndRunTasks(kPeriodicAckWindow + kAudioAckInterval);
+  testing::Mock::VerifyAndClearExpectations(sender());
   AdvanceClockAndRunTasks(kRtcpReportInterval / 4);
 
   std::vector<Clock::time_point> ack_times;
@@ -1313,35 +1341,40 @@ TEST_F(ReceiverTest, RateLimitsReAcksForBurstOfPacketsForAckedFrames) {
     sender()->SendRtpPackets({FramePacketId{0}});
     AdvanceClockAndRunTasks(milliseconds(1));
   }
-  AdvanceClockAndRunTasks(kNackFeedbackInterval + kRoundTripNetworkDelay);
+  AdvanceClockAndRunTasks(kRoundTripNetworkDelay);
   testing::Mock::VerifyAndClearExpectations(sender());
 
   ASSERT_FALSE(ack_times.empty());
   EXPECT_LE(ack_times.front() - burst_start, kRoundTripNetworkDelay);
-  for (size_t i = 1; i < ack_times.size(); ++i) {
-    EXPECT_GE(ack_times[i] - ack_times[i - 1], kNackFeedbackInterval);
+  // At most one re-ACK and one periodic ACK per kNackFeedbackInterval: no
+  // three RTCP packets within one interval.
+  for (size_t i = 2; i < ack_times.size(); ++i) {
+    EXPECT_GE(ack_times[i] - ack_times[i - 2], kNackFeedbackInterval);
   }
-  // One immediate re-ACK and at most one per interval during the burst, with
-  // no trailing re-ACK after the burst stops.
   EXPECT_LE(ack_times.size(),
-            1 + static_cast<size_t>(milliseconds(kBurstPackets) /
-                                    kNackFeedbackInterval));
+            2 * (1 + static_cast<size_t>(milliseconds(kBurstPackets) /
+                                         kNackFeedbackInterval)));
 
-  // With no more packets for ACKed frames, only the keepalive follows.
+  // After the periodic ACK window expires, only the keepalive follows.
+  EXPECT_CALL(*sender(),
+              OnReceiverCheckpoint(FrameId::first() + 2, kTargetPlayoutDelay))
+      .Times(testing::AtLeast(1));
+  AdvanceClockAndRunTasks(kPeriodicAckWindow + kAudioAckInterval);
+  testing::Mock::VerifyAndClearExpectations(sender());
+
   EXPECT_CALL(*sender(), OnReceiverCheckpoint(_, _)).Times(0);
-  AdvanceClockAndRunTasks(kRtcpReportInterval - 2 * kNackFeedbackInterval -
-                          kRoundTripNetworkDelay);
+  AdvanceClockAndRunTasks(kRtcpReportInterval - 2 * kAudioAckInterval);
   testing::Mock::VerifyAndClearExpectations(sender());
   EXPECT_CALL(*sender(),
               OnReceiverCheckpoint(FrameId::first() + 2, kTargetPlayoutDelay))
       .Times(1);
-  AdvanceClockAndRunTasks(kRtcpReportInterval / 2);
+  AdvanceClockAndRunTasks(2 * kAudioAckInterval);
   testing::Mock::VerifyAndClearExpectations(sender());
 }
 
 // Tests that a packet for an already-ACKed frame arriving within
-// kNackFeedbackInterval of the last RTCP packet does not schedule a delayed
-// re-ACK (the ACK just sent is likely still in flight to the Sender).
+// kNackFeedbackInterval of the last feedback RTCP packet does not trigger an
+// immediate re-ACK (the ACK just sent is likely still in flight to the Sender).
 TEST_F(ReceiverTest, IgnoresPacketForConsumedFrameWithinRateLimit) {
   ConstructReceiver({.stream_type = StreamType::kAudio});
   const Clock::time_point start_time = FakeClock::now();
@@ -1352,6 +1385,47 @@ TEST_F(ReceiverTest, IgnoresPacketForConsumedFrameWithinRateLimit) {
   ConsumeAndVerifyFrames(0, 2, start_time);
 
   // Re-transmit shortly after Frame 2's ACK, well within kNackFeedbackInterval.
+  // No immediate re-ACK is sent; only the scheduled periodic ACK follows.
+  EXPECT_CALL(*sender(), OnReceiverCheckpoint(_, _)).Times(0);
+  sender()->SetFrameBeingSent(SimulatedFrame(start_time, 1));
+  sender()->SendRtpPackets({FramePacketId{0}});
+  AdvanceClockAndRunTasks(kAudioAckInterval - kRoundTripNetworkDelay);
+  testing::Mock::VerifyAndClearExpectations(sender());
+
+  EXPECT_CALL(*sender(),
+              OnReceiverCheckpoint(FrameId::first() + 2, kTargetPlayoutDelay))
+      .Times(1);
+  AdvanceClockAndRunTasks(2 * kRoundTripNetworkDelay);
+  testing::Mock::VerifyAndClearExpectations(sender());
+}
+
+// Tests that the same holds after the periodic ACKs have stopped: a packet for
+// an already-ACKed frame arriving just after the kRtcpReportInterval keepalive
+// does not schedule a re-ACK, so only the next keepalive follows.
+TEST_F(ReceiverTest, IgnoresPacketForConsumedFrameJustAfterKeepalive) {
+  ConstructReceiver({.stream_type = StreamType::kAudio});
+  const Clock::time_point start_time = FakeClock::now();
+  ExchangeInitialReportPackets(start_time);
+  for (int i = 0; i <= 2; ++i) {
+    ReceiveFrame(i, start_time, kTargetPlayoutDelay, kRoundTripNetworkDelay);
+  }
+  ConsumeAndVerifyFrames(0, 2, start_time);
+
+  // Run past the periodic ACKs until the first keepalive arrives.
+  int acks = 0;
+  EXPECT_CALL(*sender(),
+              OnReceiverCheckpoint(FrameId::first() + 2, kTargetPlayoutDelay))
+      .WillRepeatedly([&](FrameId, milliseconds) { ++acks; });
+  AdvanceClockAndRunTasks(kPeriodicAckWindow + kAudioAckInterval);
+  acks = 0;
+  for (int i = 0; i < 1000 && acks == 0; ++i) {
+    AdvanceClockAndRunTasks(milliseconds(1));
+  }
+  testing::Mock::VerifyAndClearExpectations(sender());
+  ASSERT_EQ(acks, 1);
+
+  // Re-transmit a packet of Frame 1 right away, within kNackFeedbackInterval
+  // of the keepalive.
   EXPECT_CALL(*sender(), OnReceiverCheckpoint(_, _)).Times(0);
   sender()->SetFrameBeingSent(SimulatedFrame(start_time, 1));
   sender()->SendRtpPackets({FramePacketId{0}});
@@ -1377,10 +1451,71 @@ TEST_F(ReceiverTest, VideoReceiverIgnoresPacketForConsumedFrame) {
   testing::Mock::VerifyAndClearExpectations(sender());
 }
 
-// Tests that, without any packets for already-ACKed frames, an audio Receiver
-// sends no RTCP packets other than the kRtcpReportInterval keepalive.
-TEST_F(ReceiverTest, SendsOnlyKeepaliveRtcpWhenNoPacketsForAckedFrames) {
+// Tests that an audio Receiver re-sends its checkpoint every kAudioAckInterval
+// while audio is flowing, even when no frame completes. A Sender that holds
+// new frames until it gets an ACK then recovers from a lost ACK within one
+// interval, rather than waiting for a re-transmit or the 500 ms keepalive.
+TEST_F(ReceiverTest, SendsPeriodicAcksWhileAudioIsFlowing) {
   ConstructReceiver({.stream_type = StreamType::kAudio});
+  const Clock::time_point start_time = FakeClock::now();
+  ExchangeInitialReportPackets(start_time);
+  for (int i = 0; i <= 2; ++i) {
+    ReceiveFrame(i, start_time, kTargetPlayoutDelay, kRoundTripNetworkDelay);
+  }
+
+  std::vector<Clock::time_point> ack_times;
+  EXPECT_CALL(*sender(),
+              OnReceiverCheckpoint(FrameId::first() + 2, kTargetPlayoutDelay))
+      .WillRepeatedly(
+          [&](FrameId, milliseconds) { ack_times.push_back(now()); });
+  AdvanceClockAndRunTasks(kRtcpReportInterval / 2);
+  testing::Mock::VerifyAndClearExpectations(sender());
+
+  ASSERT_GE(
+      ack_times.size(),
+      static_cast<size_t>(kRtcpReportInterval / 2 / kAudioAckInterval) - 1);
+  for (size_t i = 1; i < ack_times.size(); ++i) {
+    EXPECT_EQ(ack_times[i] - ack_times[i - 1], kAudioAckInterval);
+  }
+}
+
+// Tests that an audio Receiver stops the periodic ACKs once no packets have
+// arrived for kPeriodicAckWindow, and goes back to the kRtcpReportInterval
+// keepalive.
+TEST_F(ReceiverTest, ReturnsToKeepaliveWhenAudioStops) {
+  ConstructReceiver({.stream_type = StreamType::kAudio});
+  const Clock::time_point start_time = FakeClock::now();
+  ExchangeInitialReportPackets(start_time);
+  for (int i = 0; i <= 2; ++i) {
+    ReceiveFrame(i, start_time, kTargetPlayoutDelay, kRoundTripNetworkDelay);
+  }
+  ConsumeAndVerifyFrames(0, 2, start_time);
+
+  // The last packet arrived kOneWayNetworkDelay ago. Periodic ACKs continue
+  // through the window, and one more goes out just after it.
+  int periodic_acks = 0;
+  EXPECT_CALL(*sender(),
+              OnReceiverCheckpoint(FrameId::first() + 2, kTargetPlayoutDelay))
+      .WillRepeatedly([&](FrameId, milliseconds) { ++periodic_acks; });
+  AdvanceClockAndRunTasks(kPeriodicAckWindow + kAudioAckInterval);
+  testing::Mock::VerifyAndClearExpectations(sender());
+  EXPECT_GE(periodic_acks, kPeriodicAckWindow / kAudioAckInterval - 1);
+
+  // Then only the keepalive, kRtcpReportInterval after the last periodic ACK.
+  EXPECT_CALL(*sender(), OnReceiverCheckpoint(_, _)).Times(0);
+  AdvanceClockAndRunTasks(kRtcpReportInterval - 2 * kAudioAckInterval);
+  testing::Mock::VerifyAndClearExpectations(sender());
+  EXPECT_CALL(*sender(),
+              OnReceiverCheckpoint(FrameId::first() + 2, kTargetPlayoutDelay))
+      .Times(1);
+  AdvanceClockAndRunTasks(2 * kAudioAckInterval);
+  testing::Mock::VerifyAndClearExpectations(sender());
+}
+
+// Tests that a video Receiver does not send periodic ACKs: with no packets for
+// already-ACKed frames, it sends only the kRtcpReportInterval keepalive.
+TEST_F(ReceiverTest, VideoReceiverSendsNoPeriodicAcks) {
+  ConstructReceiver({.stream_type = StreamType::kVideo});
   const Clock::time_point start_time = FakeClock::now();
   ExchangeInitialReportPackets(start_time);
   for (int i = 0; i <= 2; ++i) {
@@ -1396,6 +1531,146 @@ TEST_F(ReceiverTest, SendsOnlyKeepaliveRtcpWhenNoPacketsForAckedFrames) {
       .Times(1);
   AdvanceClockAndRunTasks(2 * kRoundTripNetworkDelay);
   testing::Mock::VerifyAndClearExpectations(sender());
+}
+
+// Tests that a periodic ACK does not count against the kNackFeedbackInterval
+// rate limit: a packet for an already-ACKed frame that arrives just after a
+// periodic ACK is still re-ACKed at once. Otherwise, the periodic ACKs sent
+// into an outage would delay the first feedback after it.
+TEST_F(ReceiverTest, PeriodicAcksDoNotDelayReAcks) {
+  ConstructReceiver({.stream_type = StreamType::kAudio});
+  const Clock::time_point start_time = FakeClock::now();
+  ExchangeInitialReportPackets(start_time);
+  for (int i = 0; i <= 2; ++i) {
+    ReceiveFrame(i, start_time, kTargetPlayoutDelay, kRoundTripNetworkDelay);
+  }
+  ConsumeAndVerifyFrames(0, 2, start_time);
+
+  // One periodic ACK goes out.
+  EXPECT_CALL(*sender(),
+              OnReceiverCheckpoint(FrameId::first() + 2, kTargetPlayoutDelay))
+      .Times(1);
+  AdvanceClockAndRunTasks(kAudioAckInterval);
+  testing::Mock::VerifyAndClearExpectations(sender());
+
+  // Re-transmit a packet of Frame 1 shortly after, as if the Sender missed the
+  // ACK. The re-ACK arrives one round trip later, well before the next
+  // periodic ACK would.
+  AdvanceClockAndRunTasks(kAudioAckInterval / 6);
+  EXPECT_CALL(*sender(),
+              OnReceiverCheckpoint(FrameId::first() + 2, kTargetPlayoutDelay))
+      .Times(1);
+  sender()->SetFrameBeingSent(SimulatedFrame(start_time, 1));
+  sender()->SendRtpPackets({FramePacketId{0}});
+  AdvanceClockAndRunTasks(kRoundTripNetworkDelay);
+  testing::Mock::VerifyAndClearExpectations(sender());
+}
+
+// Tests that a periodic ACK does not delay the first NACK either: when a
+// packet of a newer frame arrives just after a periodic ACK, revealing a
+// missing frame, the NACK goes out at once rather than kNackFeedbackInterval
+// after the periodic ACK.
+TEST_F(ReceiverTest, PeriodicAcksDoNotDelayNacks) {
+  ConstructReceiver({.stream_type = StreamType::kAudio});
+  const Clock::time_point start_time = FakeClock::now();
+  ExchangeInitialReportPackets(start_time);
+  for (int i = 0; i <= 2; ++i) {
+    ReceiveFrame(i, start_time, kTargetPlayoutDelay, kRoundTripNetworkDelay);
+  }
+  ConsumeAndVerifyFrames(0, 2, start_time);
+
+  // One periodic ACK goes out.
+  EXPECT_CALL(*sender(),
+              OnReceiverCheckpoint(FrameId::first() + 2, kTargetPlayoutDelay))
+      .Times(1);
+  AdvanceClockAndRunTasks(kAudioAckInterval);
+  testing::Mock::VerifyAndClearExpectations(sender());
+
+  // Frame 4 arrives shortly after, but Frame 3 never did. The NACK for Frame 3
+  // arrives one round trip later, well before the next periodic ACK would.
+  AdvanceClockAndRunTasks(kAudioAckInterval / 6);
+  EXPECT_CALL(*sender(),
+              OnReceiverCheckpoint(FrameId::first() + 2, kTargetPlayoutDelay))
+      .Times(1);
+  EXPECT_CALL(*sender(),
+              OnReceiverIsMissingPackets(testing::Contains(
+                  PacketNack{FrameId::first() + 3, kAllPacketsLost})))
+      .Times(1);
+  sender()->SetFrameBeingSent(SimulatedFrame(start_time, 4));
+  sender()->SendRtpPackets({FramePacketId{0}});
+  AdvanceClockAndRunTasks(kRoundTripNetworkDelay);
+  testing::Mock::VerifyAndClearExpectations(sender());
+}
+
+// Tests that when feedback is needed before an already-scheduled periodic ACK
+// (ScheduleNackFeedback() keeps the earlier timer), that RTCP packet is sent as
+// feedback and counts against the kNackFeedbackInterval rate limit: a packet
+// for an already-ACKed frame arriving just after it is not re-ACKed at once.
+TEST_F(ReceiverTest, PeriodicAckTurnedIntoFeedbackCountsAgainstRateLimit) {
+  ConstructReceiver({.stream_type = StreamType::kAudio});
+  const Clock::time_point start_time = FakeClock::now();
+  ExchangeInitialReportPackets(start_time);
+  for (int i = 0; i <= 2; ++i) {
+    ReceiveFrame(i, start_time, kTargetPlayoutDelay, kRoundTripNetworkDelay);
+  }
+  ConsumeAndVerifyFrames(0, 2, start_time);
+
+  // Frame 2's ACK went out a half round trip ago, so a periodic ACK is due
+  // kAudioAckInterval after it. The first packet of the multi-packet Frame 3
+  // needs NACK feedback no earlier than that, so the periodic ACK timer is
+  // kept, and sends the NACKs.
+  sender()->SetFrameBeingSent(SimulatedFrame(start_time, 3));
+  ASSERT_GE(sender()->GetAllPacketIds().size(), 2u);
+  EXPECT_CALL(*sender(),
+              OnReceiverCheckpoint(FrameId::first() + 2, kTargetPlayoutDelay))
+      .Times(1);
+  EXPECT_CALL(*sender(), OnReceiverIsMissingPackets(_)).Times(1);
+  sender()->SendRtpPackets({FramePacketId{0}});
+  AdvanceClockAndRunTasks(kAudioAckInterval);
+  testing::Mock::VerifyAndClearExpectations(sender());
+
+  // A re-transmit of Frame 1 arrives a round trip later: within the rate limit
+  // of that feedback, so nothing goes out until the next NACK interval.
+  EXPECT_CALL(*sender(), OnReceiverCheckpoint(_, _)).Times(0);
+  EXPECT_CALL(*sender(), OnReceiverIsMissingPackets(_)).Times(0);
+  sender()->SetFrameBeingSent(SimulatedFrame(start_time, 1));
+  sender()->SendRtpPackets({FramePacketId{0}});
+  AdvanceClockAndRunTasks(kNackFeedbackInterval - 2 * kRoundTripNetworkDelay);
+  testing::Mock::VerifyAndClearExpectations(sender());
+}
+
+// Tests that periodic ACKs and re-ACKs together stay bounded during a burst of
+// packets for already-ACKed frames: at most one of each per
+// kNackFeedbackInterval.
+TEST_F(ReceiverTest, RateLimitsReAcksAlongsidePeriodicAcks) {
+  ConstructReceiver({.stream_type = StreamType::kAudio});
+  const Clock::time_point start_time = FakeClock::now();
+  ExchangeInitialReportPackets(start_time);
+  for (int i = 0; i <= 2; ++i) {
+    ReceiveFrame(i, start_time, kTargetPlayoutDelay, kRoundTripNetworkDelay);
+  }
+  ConsumeAndVerifyFrames(0, 2, start_time);
+  AdvanceClockAndRunTasks(kAudioAckInterval / 2);
+
+  std::vector<Clock::time_point> ack_times;
+  EXPECT_CALL(*sender(),
+              OnReceiverCheckpoint(FrameId::first() + 2, kTargetPlayoutDelay))
+      .WillRepeatedly(
+          [&](FrameId, milliseconds) { ack_times.push_back(now()); });
+  constexpr int kBurstPackets = 100;
+  sender()->SetFrameBeingSent(SimulatedFrame(start_time, 2));
+  for (int i = 0; i < kBurstPackets; ++i) {
+    sender()->SendRtpPackets({FramePacketId{0}});
+    AdvanceClockAndRunTasks(milliseconds(1));
+  }
+  testing::Mock::VerifyAndClearExpectations(sender());
+
+  for (size_t i = 2; i < ack_times.size(); ++i) {
+    EXPECT_GE(ack_times[i] - ack_times[i - 2], kNackFeedbackInterval);
+  }
+  EXPECT_LE(ack_times.size(),
+            2 * (1 + static_cast<size_t>(milliseconds(kBurstPackets) /
+                                         kNackFeedbackInterval)));
 }
 
 // Verifies that a playout event is correctly reported to the sender.

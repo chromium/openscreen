@@ -319,17 +319,18 @@ void ReceiverImpl::OnReceivedRtpPacket(Clock::time_point arrival_time,
   packet_router_->OnValidPacketReceived();
   stats_tracker_.OnReceivedValidRtpPacket(part->sequence_number,
                                           part->rtp_timestamp, arrival_time);
+  last_rtp_packet_arrival_time_ = arrival_time;
 
   // Ignore packets for frames the Receiver is no longer interested in.
   if (part->frame_id <= checkpoint_frame()) {
     if (config_.stream_type == StreamType::kAudio &&
-        arrival_time >= last_rtcp_send_time_ + kNackFeedbackInterval) {
+        arrival_time >= last_feedback_send_time_ + kNackFeedbackInterval) {
       // The Sender is re-sending a frame that is already ACKed, so it most
       // likely missed the ACK, and it may hold new frames until it gets one.
-      // Re-send the checkpoint rather than waiting on the 500 ms keepalive
-      // timer, unless an RTCP packet was just sent within the rate-limit
-      // interval (likely still in flight to the Sender).
-      ScheduleNackFeedback(last_rtcp_send_time_);
+      // Re-send the checkpoint rather than waiting on the next timer, unless
+      // feedback was just sent within the rate-limit interval (likely still
+      // in flight to the Sender).
+      ScheduleNackFeedback(last_feedback_send_time_);
     }
     RECEIVER_VLOG << "ignoring packet for frame " << part->frame_id
                   << " as it has been consumed or dropped already.";
@@ -379,7 +380,7 @@ void ReceiverImpl::OnReceivedRtpPacket(Clock::time_point arrival_time,
     // latest frame), schedule NACK feedback instead of waiting on the 500 ms
     // keepalive timer.
     if (checkpoint_frame() < latest_frame_expected_) {
-      ScheduleNackFeedback(last_rtcp_send_time_);
+      ScheduleNackFeedback(last_feedback_send_time_);
     }
     RECEIVER_VLOG << "ignoring redundant packet for frame " << part->frame_id;
     return;
@@ -437,7 +438,7 @@ void ReceiverImpl::OnReceivedRtpPacket(Clock::time_point arrival_time,
       // A packet for a newer frame arrived while an earlier frame is still
       // incomplete, meaning the Sender has already moved past the earlier
       // frame. Schedule NACK feedback as soon as rate-limiting allows.
-      ScheduleNackFeedback(last_rtcp_send_time_);
+      ScheduleNackFeedback(last_feedback_send_time_);
     } else if (is_new_latest_frame) {
       // The first packet of `checkpoint_frame() + 1` arrived, and the frame
       // spans multiple packets. Pull the 500 ms keepalive timer down to
@@ -479,7 +480,7 @@ void ReceiverImpl::OnReceivedRtpPacket(Clock::time_point arrival_time,
     // still incomplete, so `AdvanceCheckpoint()` did not run `SendRtcp()`.
     // Schedule NACK/ACK feedback at the NACK interval rather than waiting on
     // the 500 ms keepalive timer.
-    ScheduleNackFeedback(last_rtcp_send_time_);
+    ScheduleNackFeedback(last_feedback_send_time_);
   }
 
   // Since a frame has become complete, schedule a check to see whether this or
@@ -530,7 +531,9 @@ void ReceiverImpl::OnReceivedRtcpPacket(Clock::time_point arrival_time,
   SendRtcp();
 }
 
-void ReceiverImpl::SendRtcp() {
+void ReceiverImpl::SendRtcp(bool is_periodic_ack) {
+  const Clock::time_point now = now_();
+
   // Collect ACK/NACK feedback for all active frames in the queue.
   std::vector<PacketNack> packet_nacks;
   std::vector<FrameId> frame_acks;
@@ -555,7 +558,7 @@ void ReceiverImpl::SendRtcp() {
       AddEventToPendingLogs(rtp_timestamp,
                             RtcpReceiverEventLogMessage{
                                 .type = StatisticsEvent::Type::kFrameAckSent,
-                                .timestamp = now_(),
+                                .timestamp = now,
                             });
     }
     pending_frame_acks_.clear();
@@ -565,30 +568,47 @@ void ReceiverImpl::SendRtcp() {
   }
 
   // Build and send a compound RTCP packet.
-  const Clock::duration interval =
-      (packet_nacks.empty() ? kRtcpReportInterval : kNackFeedbackInterval);
+  const bool has_nacks = !packet_nacks.empty();
   rtcp_builder_->IncludeFeedbackInNextPacket(std::move(packet_nacks),
                                              std::move(frame_acks));
-  last_rtcp_send_time_ = now_();
+  // A periodic ACK also carries NACKs if a frame became incomplete since it was
+  // scheduled, either here or by ScheduleNackFeedback() keeping this timer, and
+  // then counts against the rate limit like any other feedback.
+  if (!is_periodic_ack || has_nacks) {
+    last_feedback_send_time_ = now;
+  }
   const size_t max_packet_size =
       static_cast<size_t>(packet_router_->max_packet_size());
   if (rtcp_buffer_.size() != max_packet_size) {
     rtcp_buffer_.resize(max_packet_size);
   }
-  packet_router_->SendRtcpPacket(
-      rtcp_builder_->BuildPacket(last_rtcp_send_time_, rtcp_buffer_));
+  packet_router_->SendRtcpPacket(rtcp_builder_->BuildPacket(now, rtcp_buffer_));
 
   // Schedule the automatic sending of another RTCP packet, if this method is
   // not called within some bounded amount of time. While incomplete frames
   // exist in the queue, send RTCP packets (with ACK/NACK feedback) frequently.
-  // When there are no incomplete frames, use a longer "keepalive" interval.
-  next_rtcp_send_time_ = last_rtcp_send_time_ + interval;
-  rtcp_alarm_.Schedule([this] { SendRtcp(); }, next_rtcp_send_time_);
+  // When there are no incomplete frames, an audio Receiver keeps re-sending its
+  // checkpoint while packets are arriving. Otherwise, use a longer "keepalive"
+  // interval.
+  Clock::duration interval = kNackFeedbackInterval;
+  bool next_is_periodic_ack = false;
+  if (!has_nacks) {
+    next_is_periodic_ack =
+        config_.stream_type == StreamType::kAudio &&
+        last_rtp_packet_arrival_time_ != Clock::time_point::min() &&
+        now - last_rtp_packet_arrival_time_ < kPeriodicAckWindow;
+    interval = next_is_periodic_ack ? kAudioAckInterval : kRtcpReportInterval;
+  }
+  next_rtcp_send_time_ = now + interval;
+  rtcp_alarm_.Schedule(
+      [this, next_is_periodic_ack] { SendRtcp(next_is_periodic_ack); },
+      next_rtcp_send_time_);
 }
 
 void ReceiverImpl::ScheduleNackFeedback(Clock::time_point reference_time) {
   const Clock::time_point desired_time =
-      std::max(last_rtcp_send_time_, reference_time) + kNackFeedbackInterval;
+      std::max(last_feedback_send_time_, reference_time) +
+      kNackFeedbackInterval;
   if (desired_time >= next_rtcp_send_time_) {
     return;
   }
