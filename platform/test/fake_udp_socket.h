@@ -56,9 +56,6 @@ class FakeUdpSocket : public UdpSocket {
   void EnqueueJoinMulticastGroupResult(const Error& error) {
     join_multicast_group_errors_.push(error);
   }
-  void EnqueueSetDscpResult(const Error& error) {
-    set_dscp_errors_.push(error);
-  }
 
   // Accessors for the size of the internal error queues.
   size_t bind_queue_size() { return bind_errors_.size(); }
@@ -69,7 +66,6 @@ class FakeUdpSocket : public UdpSocket {
   size_t join_multicast_group_queue_size() {
     return join_multicast_group_errors_.size();
   }
-  size_t set_dscp_queue_size() { return set_dscp_errors_.size(); }
 
   void MockReceivePacket(UdpPacket packet);
 
@@ -84,7 +80,6 @@ class FakeUdpSocket : public UdpSocket {
   std::queue<Error> send_errors_;
   std::queue<Error> set_multicast_outbound_interface_errors_;
   std::queue<Error> join_multicast_group_errors_;
-  std::queue<Error> set_dscp_errors_;
 };
 
 }  // namespace openscreen

@@ -611,7 +611,12 @@ void UdpSocketPosix::SetDscp(UdpSocket::DscpMode mode) {
   // digits.
   const int value = static_cast<int>(mode) << 2;
   if (setsockopt(handle_.fd, level, option, &value, sizeof(value)) == -1) {
-    OnError(Error::Code::kSocketOptionSettingFailure);
+    // DSCP is only a QoS hint, so a failure here must not close the socket.
+    // Packets are still sent, just without the requested marking.
+    const int saved_errno = errno;
+    OSP_LOG_WARN << "Failed to set DSCP to " << static_cast<int>(mode)
+                 << " for " << local_endpoint_ << ": "
+                 << std::strerror(saved_errno);
     return;
   }
 

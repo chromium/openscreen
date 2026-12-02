@@ -67,3 +67,7 @@ socket->SetDscp(static_cast<UdpSocket::DscpMode>(55));
 // Standard value.
 socket->SetDscp(UdpSocket::DscpMode::kEF);
 ```
+
+`SetDscp()` is best-effort. If the platform rejects the value (for example, if
+`setsockopt()` fails), the socket stays open and keeps sending packets without
+the DSCP marking, and `UdpSocket::Client::OnError()` is not called.

@@ -45,8 +45,7 @@ void FakeUdpSocket::JoinMulticastGroup(const IPAddress& address,
 }
 
 void FakeUdpSocket::SetDscp(DscpMode mode) {
-  OSP_CHECK(set_dscp_errors_.size()) << "No SetDscp responses queued.";
-  ProcessConfigurationMethod(&set_dscp_errors_);
+  // SetDscp() is best-effort and never reports errors to the client.
 }
 
 void FakeUdpSocket::MockReceivePacket(UdpPacket packet) {

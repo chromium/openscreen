@@ -4,6 +4,9 @@
 
 #include "platform/impl/udp_socket_posix.h"
 
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/ip.h>
 #include <sys/socket.h>
 
 #include <memory>
@@ -186,6 +189,47 @@ TEST(UdpSocketPosixTest, NonReusableSocketPortCannotBeShared) {
   second_socket->SetReuseAddress(true);
   EXPECT_CALL(second_client, OnError(_, _)).Times(1);
   second_socket->Bind();
+}
+
+TEST(UdpSocketPosixTest, SetsDscp) {
+  FakeClock clock(Clock::now());
+  FakeTaskRunner task_runner(clock);
+  testing::StrictMock<FakeUdpSocket::MockClient> client;
+  const auto socket = CreateSocket(
+      task_runner, client, IPEndpoint{IPAddress::kV4LoopbackAddress(), 0});
+  ASSERT_TRUE(socket);
+  EXPECT_CALL(client, OnBound(_)).Times(1);
+  socket->Bind();
+
+  socket->SetDscp(UdpSocket::DscpMode::kAF41);
+
+  int tos = -1;
+  socklen_t optlen = sizeof(tos);
+  ASSERT_EQ(getsockopt(static_cast<UdpSocketPosix&>(*socket).GetHandle().fd,
+                       IPPROTO_IP, IP_TOS, &tos, &optlen),
+            0);
+  // DSCP occupies the six most significant bits of the TOS byte.
+  EXPECT_EQ(tos >> 2, static_cast<int>(UdpSocket::DscpMode::kAF41));
+}
+
+// DSCP is only a QoS hint, so failing to set it must not close the socket or
+// report a fatal error to the client.
+TEST(UdpSocketPosixTest, SetDscpFailureKeepsSocketOpen) {
+  FakeClock clock(Clock::now());
+  FakeTaskRunner task_runner(clock);
+  testing::StrictMock<FakeUdpSocket::MockClient> client;
+
+  // setsockopt() fails with ENOTSOCK on a file descriptor that is not a
+  // socket. No PlatformClientPosix is passed, so no reader polls `fd`.
+  const int fd = open("/dev/null", O_RDONLY);
+  ASSERT_GE(fd, 0);
+  UdpSocketPosix socket(task_runner, &client, SocketHandle(fd),
+                        IPEndpoint{IPAddress::kV4LoopbackAddress(), 0},
+                        /*platform_client=*/nullptr);
+
+  EXPECT_CALL(client, OnError(_, _)).Times(0);
+  socket.SetDscp(UdpSocket::DscpMode::kEF);
+  EXPECT_EQ(socket.GetHandle().fd, fd);
 }
 
 }  // namespace

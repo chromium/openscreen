@@ -49,7 +49,6 @@ class UdpSocket {
     //   UdpSocket::Bind()
     //   UdpSocket::SetMulticastOutboundInterface(...)
     //   UdpSocket::JoinMulticastGroup(...)
-    //   UdpSocket::SetDscp(...)
     virtual void OnError(UdpSocket* socket, const Error& error) = 0;
 
     // Method called when an error occurs during a SendMessage call.
@@ -137,7 +136,10 @@ class UdpSocket {
   // block, which can be expected during normal operation.
   virtual void SendMessage(ByteView data, const IPEndpoint& dest) = 0;
 
-  // Sets the DSCP value to use for all messages sent from this socket.
+  // Sets the DSCP value to use for all messages sent from this socket. DSCP is
+  // only a QoS hint, so this is best-effort: if the platform rejects the value,
+  // the socket stays open and keeps sending packets without the marking, and
+  // Client::OnError() is not called.
   virtual void SetDscp(DscpMode mode) = 0;
 
   // Optional: Sets whether Bind() allows the local address and port to be
