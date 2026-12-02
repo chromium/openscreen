@@ -42,9 +42,7 @@ class TraceLoggingPlatform {
   virtual void LogAsyncEnd(TraceEvent event) = 0;
 
   // Log a flow event.
-  // TODO(crbug.com/479316209): fast-follow: make non-optional once implemented
-  // in Chromium.
-  virtual void LogFlow(TraceEvent event, FlowType type);
+  virtual void LogFlow(TraceEvent event, FlowType type) = 0;
 };
 
 }  // namespace openscreen

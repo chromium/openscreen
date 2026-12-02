@@ -139,7 +139,7 @@ IPEndpoint UdpSocketPosix::GetLocalEndpoint() const {
     // socket isn't bound yet. In this case, leave the original value in-place.
     switch (version_) {
       case UdpSocket::Version::kV4: {
-        struct sockaddr_in address {};
+        struct sockaddr_in address{};
         socklen_t address_len = sizeof(address);
         if (getsockname(handle_.fd,
                         reinterpret_cast<struct sockaddr*>(&address),
@@ -152,7 +152,7 @@ IPEndpoint UdpSocketPosix::GetLocalEndpoint() const {
       }
 
       case UdpSocket::Version::kV6: {
-        struct sockaddr_in6 address {};
+        struct sockaddr_in6 address{};
         socklen_t address_len = sizeof(address);
         if (getsockname(handle_.fd,
                         reinterpret_cast<struct sockaddr*>(&address),
@@ -240,7 +240,7 @@ void UdpSocketPosix::SetMulticastOutboundInterface(
 
   switch (local_endpoint_.address.version()) {
     case UdpSocket::Version::kV4: {
-      struct ip_mreqn multicast_properties {};
+      struct ip_mreqn multicast_properties{};
       // Appropriate address is set based on `imr_ifindex` when set.
       multicast_properties.imr_address.s_addr = INADDR_ANY;
       multicast_properties.imr_multiaddr.s_addr = INADDR_ANY;
@@ -285,7 +285,7 @@ void UdpSocketPosix::JoinMulticastGroup(const IPAddress& address,
         OnError(Error::Code::kSocketOptionSettingFailure);
         return;
       }
-      struct ip_mreqn multicast_properties {};
+      struct ip_mreqn multicast_properties{};
       // Appropriate address is set based on `imr_ifindex` when set.
       multicast_properties.imr_address.s_addr = INADDR_ANY;
       multicast_properties.imr_ifindex =
@@ -304,8 +304,9 @@ void UdpSocketPosix::JoinMulticastGroup(const IPAddress& address,
       if (it != interfaces.end()) {
         for (const auto& ip_net : it->addresses) {
           if (ip_net.address.version() == IPAddress::Version::kV4) {
-            ip_net.address.CopyToV4(
-                reinterpret_cast<uint8_t*>(&multicast_properties.imr_address));
+            ip_net.address.CopyTo(std::span<uint8_t>(
+                reinterpret_cast<uint8_t*>(&multicast_properties.imr_address),
+                sizeof(multicast_properties.imr_address)));
             break;
           }
         }
@@ -428,7 +429,7 @@ ErrorOr<UdpPacket> ReceiveMessageInternal(int fd) {
   }
 
   UdpPacket packet(upper_bound_bytes);
-  struct msghdr msg {};
+  struct msghdr msg{};
   SockAddrType sa{};
   msg.msg_name = &sa;
   msg.msg_namelen = sizeof(sa);
@@ -537,7 +538,7 @@ void UdpSocketPosix::SendMessage(ByteView data, const IPEndpoint& dest) {
 
   struct iovec iov = {
       reinterpret_cast<void*>(const_cast<uint8_t*>(data.data())), data.size()};
-  struct msghdr msg {};
+  struct msghdr msg{};
   msg.msg_iov = &iov;
   msg.msg_iovlen = 1;
   msg.msg_control = nullptr;
@@ -547,7 +548,7 @@ void UdpSocketPosix::SendMessage(ByteView data, const IPEndpoint& dest) {
   ssize_t num_bytes_sent = -2;
   switch (dest.address.version()) {
     case UdpSocket::Version::kV4: {
-      struct sockaddr_in sa {};
+      struct sockaddr_in sa{};
       sa.sin_family = AF_INET;
       sa.sin_port = htons(dest.port);
       dest.address.CopyTo(std::span<uint8_t>(
@@ -559,7 +560,7 @@ void UdpSocketPosix::SendMessage(ByteView data, const IPEndpoint& dest) {
     }
 
     case UdpSocket::Version::kV6: {
-      struct sockaddr_in6 sa {};
+      struct sockaddr_in6 sa{};
       sa.sin6_family = AF_INET6;
       sa.sin6_port = htons(dest.port);
       dest.address.CopyTo(std::span<uint8_t>(

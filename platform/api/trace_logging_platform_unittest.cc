@@ -20,6 +20,7 @@ class FakeTraceLoggingPlatform : public TraceLoggingPlatform {
   void LogTrace(TraceEvent event, Clock::time_point end_time) override {}
   void LogAsyncStart(TraceEvent event) override {}
   void LogAsyncEnd(TraceEvent event) override {}
+  void LogFlow(TraceEvent event, FlowType type) override {}
 };
 
 class TraceLoggingActivationTest : public ::testing::Test {

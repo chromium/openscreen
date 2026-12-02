@@ -11,7 +11,6 @@
 #include <type_traits>
 #include <utility>
 
-
 namespace openscreen {
 
 // Represents an error returned by an OSP library operation.  An error has a
@@ -265,8 +264,6 @@ std::ostream& operator<<(std::ostream& out, const Error& error);
 //     return Error(kBadThingHappened, "No can do");
 //   }
 // }
-//
-// TODO(mfoltz): Add support for type conversions.
 template <typename ValueType>
 class ErrorOr {
  public:
