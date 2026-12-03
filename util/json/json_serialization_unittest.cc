@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
 
@@ -173,6 +174,61 @@ TEST_P(JsonSerializationTest, ParsesObjectKeysWithEscapes) {
   EXPECT_EQ(value["line\nbreak"].asInt(), 2);
   EXPECT_EQ(value["caf\xC3\xA9"].asInt(), 3);
   EXPECT_EQ(value[std::string("k\0ey", 4)].asInt(), 4);
+}
+
+// Values that need care when a backend converts between json::Value and its
+// own representation, such as 64-bit integers and embedded NULs.
+TEST_P(JsonSerializationTest, EdgeCaseValuesRoundTrip) {
+  const std::string value_with_nul("a\0b", 3);
+  const std::string key_with_nul("k\0ey", 4);
+
+  json::Value items(json::ValueType::kArray);
+  items.append(1);
+  items.append("two");
+  items.append(json::Value());
+
+  json::Value root(json::ValueType::kObject);
+  root["title"] = "example";
+  root["negative"] = -42;
+  root["int64_min"] = json::Value(std::numeric_limits<int64_t>::min());
+  root["uint64_max"] = json::Value(std::numeric_limits<uint64_t>::max());
+  root["real"] = 0.1;
+  root["integral_real"] = 1.0;
+  root["flag"] = false;
+  root["with_nul"] = json::Value(value_with_nul);
+  root[key_with_nul] = "nul key";
+  root["empty_arr"] = json::Value(json::ValueType::kArray);
+  root["empty_obj"] = json::Value(json::ValueType::kObject);
+  root["nested"]["inner"]["deep"] = "value";
+  root["items"] = items;
+
+  const ErrorOr<std::string> serialized = Stringify(root);
+  ASSERT_TRUE(serialized.is_value());
+  const ErrorOr<json::Value> parsed = Parse(serialized.value());
+  ASSERT_TRUE(parsed.is_value());
+  const json::Value& value = parsed.value();
+
+  ASSERT_TRUE(value.isObject());
+  EXPECT_EQ(value["title"].asString(), "example");
+  EXPECT_EQ(value["negative"].asInt(), -42);
+  EXPECT_EQ(value["int64_min"].asInt64(), std::numeric_limits<int64_t>::min());
+  EXPECT_EQ(value["uint64_max"].type(), json::ValueType::kUInt);
+  EXPECT_EQ(value["uint64_max"].asUInt64(),
+            std::numeric_limits<uint64_t>::max());
+  EXPECT_EQ(value["real"].asDouble(), 0.1);
+  EXPECT_EQ(value["integral_real"].type(), json::ValueType::kReal);
+  EXPECT_FALSE(value["flag"].asBool());
+  EXPECT_EQ(value["with_nul"].asString(), value_with_nul);
+  EXPECT_EQ(value[key_with_nul].asString(), "nul key");
+  EXPECT_TRUE(value["empty_arr"].isArray());
+  EXPECT_TRUE(value["empty_arr"].empty());
+  EXPECT_TRUE(value["empty_obj"].isObject());
+  EXPECT_TRUE(value["empty_obj"].empty());
+  EXPECT_EQ(value["nested"]["inner"]["deep"].asString(), "value");
+  ASSERT_EQ(value["items"].size(), 3u);
+  EXPECT_EQ(value["items"][0].asInt(), 1);
+  EXPECT_EQ(value["items"][1].asString(), "two");
+  EXPECT_TRUE(value["items"][2].isNull());
 }
 
 #if defined(USE_JSON_SERDE)

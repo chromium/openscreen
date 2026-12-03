@@ -9,7 +9,4 @@ include_rules = [
 
   # Intra-libcast dependencies must be explicit.
   '-cast',
-
-  # Includes from third_party/jsoncpp/src/include
-  '+json/value.h'
 ]

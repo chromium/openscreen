@@ -74,12 +74,10 @@ openscreen_source_set("streaming_configs") {
     "resolution.cc",
   ]
 
-  public_deps = [ "../../third_party/jsoncpp" ]
+  # resolution.h uses json::Value (and SimpleFraction).
+  public_deps = [ "../../util" ]
 
-  deps = [
-    "../../platform:base",
-    "../../util",
-  ]
+  deps = [ "../../platform:base" ]
 }
 
 openscreen_source_set("common") {

@@ -4,7 +4,6 @@
 
 #include "util/json/json_value.h"
 
-#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <sstream>
@@ -154,31 +153,12 @@ TEST(JsonValueDomTest, ObjectOperations) {
             3u);  // "foo", "num", and "nonexistent" (auto-inserted on read [])
 }
 
-TEST(JsonValueDomTest, JsonCppShims) {
-  ::Json::Value cpp_val(::Json::objectValue);
-  cpp_val["msg"] = "test";
-  cpp_val["code"] = 200;
-
-  json::Value os_val(cpp_val);
-  EXPECT_TRUE(os_val.isObject());
-  EXPECT_EQ(os_val["msg"].asString(), "test");
-  EXPECT_EQ(os_val["code"].asInt(), 200);
-
-  ::Json::Value converted_back = static_cast<::Json::Value>(os_val);
-  EXPECT_TRUE(converted_back.isObject());
-  EXPECT_EQ(converted_back["msg"].asString(), "test");
-  EXPECT_EQ(converted_back["code"].asInt(), 200);
-}
-
 TEST(JsonValueDomTest, StreamOutput) {
   json::Value val(json::ValueType::kObject);
   val["a"] = json::Value(1);
   val["b"] = json::Value("two");
 
-  ::Json::Value expected(::Json::objectValue);
-  expected["a"] = 1;
-  expected["b"] = "two";
-  ErrorOr<std::string> expected_string = json::Stringify(expected);
+  ErrorOr<std::string> expected_string = json::Stringify(val);
   ASSERT_TRUE(expected_string);
 
   std::ostringstream ss;
@@ -274,16 +254,7 @@ TEST(JsonValueDomTest, AsConversionsMatchJsonCpp) {
   EXPECT_EQ(json::Value().asString(), "");
 }
 
-TEST(JsonValueDomTest, AsStringOnDoubleMatchesJsonCpp) {
-  for (const double val :
-       {0.0, -0.0, 1.0, -1.0, 0.1, 1.5, 1234567.0, 1e300, -1e-300, 5e-324,
-        static_cast<double>(INT64_MAX), std::numeric_limits<double>::max(),
-        std::numeric_limits<double>::quiet_NaN(),
-        std::numeric_limits<double>::infinity(),
-        -std::numeric_limits<double>::infinity()}) {
-    SCOPED_TRACE(val);
-    EXPECT_EQ(json::Value(val).asString(), ::Json::Value(val).asString());
-  }
+TEST(JsonValueDomTest, AsStringOnDouble) {
   EXPECT_EQ(json::Value(1234567.0).asString(), "1234567.0");
   EXPECT_EQ(json::Value(0.1).asString(), "0.10000000000000001");
   EXPECT_EQ(json::Value(std::numeric_limits<double>::quiet_NaN()).asString(),
@@ -400,25 +371,14 @@ TEST(JsonValueDomTest, AppendOwnElement) {
   EXPECT_EQ(arr[100].asString(), "first");
 }
 
-TEST(JsonValueDomTest, ConstructFromJsonCppValueType) {
-  // Json::ValueType is an unscoped enum, so without a dedicated constructor
-  // these would pick Value(int).
-  EXPECT_TRUE(json::Value(::Json::nullValue).isNull());
-  EXPECT_EQ(json::Value(::Json::intValue).type(), json::ValueType::kInt);
-  EXPECT_EQ(json::Value(::Json::uintValue).type(), json::ValueType::kUInt);
-  EXPECT_EQ(json::Value(::Json::realValue).type(), json::ValueType::kReal);
-  EXPECT_TRUE(json::Value(::Json::stringValue).isString());
-  EXPECT_TRUE(json::Value(::Json::booleanValue).isBool());
-  EXPECT_TRUE(json::Value(::Json::arrayValue).isArray());
-  EXPECT_TRUE(json::Value(::Json::objectValue).isObject());
-
-  json::Value implicit_array = ::Json::arrayValue;
+TEST(JsonValueDomTest, ConstructFromValueTypeConstant) {
+  json::Value implicit_array = json::arrayValue;
   EXPECT_TRUE(implicit_array.isArray());
   json::Value implicit_object = json::objectValue;
   EXPECT_TRUE(implicit_object.isObject());
 
   json::Value root;
-  root["streams"] = ::Json::arrayValue;
+  root["streams"] = json::arrayValue;
   EXPECT_TRUE(root["streams"].isArray());
 }
 
@@ -436,19 +396,6 @@ TEST(JsonValueDomTest, Comparisons) {
   EXPECT_NE(json::Value(1), json::Value(1u));
   EXPECT_NE(json::Value(1), json::Value(1.0));
 
-  // Comparing against a Json::Value, in both orders.
-  ::Json::Value cpp(::Json::objectValue);
-  cpp["type"] = "OFFER";
-  cpp["seqNum"] = 1;
-  EXPECT_TRUE(obj == cpp);
-  EXPECT_TRUE(cpp == obj);
-  EXPECT_FALSE(obj != cpp);
-  cpp["seqNum"] = 2;
-  EXPECT_TRUE(obj != cpp);
-  EXPECT_TRUE(cpp != obj);
-  cpp["seqNum"] = 1u;
-  EXPECT_TRUE(obj != cpp);
-
   // operator bool matches Json::Value: true unless null.
   EXPECT_FALSE(json::Value());
   EXPECT_TRUE(json::Value(0));
@@ -461,61 +408,6 @@ TEST(JsonValueDomTest, ConstObjectLookupDoesNotInsert) {
   const json::Value& const_obj = obj;
   EXPECT_TRUE(const_obj["missing"].isNull());
   EXPECT_EQ(obj.size(), 1u);
-}
-
-TEST(JsonValueDomTest, JsonCppRoundTripConversion) {
-  const std::string value_with_nul("a\0b", 3);
-  const std::string key_with_nul("k\0ey", 4);
-
-  ::Json::Value root(::Json::objectValue);
-  root["title"] = "example";
-  root["count"] = 10;
-  root["negative"] = -42;
-  root["int64_min"] = ::Json::Value::Int64{INT64_MIN};
-  root["uint64_max"] = ::Json::Value::UInt64{UINT64_MAX};
-  root["real"] = 0.1;
-  root["integral_real"] = 1.0;
-  root["negative_zero"] = -0.0;
-  root["flag"] = false;
-  root["with_nul"] = ::Json::Value(
-      value_with_nul.data(), value_with_nul.data() + value_with_nul.size());
-  root[key_with_nul] = "nul key";
-  root["empty_arr"] = ::Json::Value(::Json::arrayValue);
-  root["nested"]["inner"]["deep"] = "value";
-  root["items"].append(1);
-  root["items"].append("two");
-  root["items"].append(::Json::Value(::Json::nullValue));
-
-  json::Value os_val(root);
-  EXPECT_TRUE(os_val == root);
-  ASSERT_TRUE(os_val.isObject());
-  EXPECT_EQ(os_val["title"].asString(), "example");
-  EXPECT_EQ(os_val["count"].type(), json::ValueType::kInt);
-  EXPECT_EQ(os_val["negative"].asInt(), -42);
-  EXPECT_EQ(os_val["int64_min"].asInt64(), INT64_MIN);
-  EXPECT_EQ(os_val["uint64_max"].type(), json::ValueType::kUInt);
-  EXPECT_EQ(os_val["uint64_max"].asUInt64(), UINT64_MAX);
-  EXPECT_EQ(os_val["real"].asDouble(), 0.1);
-  EXPECT_EQ(os_val["integral_real"].type(), json::ValueType::kReal);
-  EXPECT_TRUE(std::signbit(os_val["negative_zero"].asDouble()));
-  EXPECT_FALSE(os_val["flag"].asBool());
-  EXPECT_EQ(os_val["with_nul"].asString(), value_with_nul);
-  EXPECT_EQ(os_val[key_with_nul].asString(), "nul key");
-  EXPECT_TRUE(os_val["empty_arr"].isArray());
-  EXPECT_TRUE(os_val["empty_arr"].empty());
-  EXPECT_EQ(os_val["nested"]["inner"]["deep"].asString(), "value");
-  ASSERT_EQ(os_val["items"].size(), 3u);
-  EXPECT_EQ(os_val["items"][0].asInt(), 1);
-  EXPECT_EQ(os_val["items"][1].asString(), "two");
-  EXPECT_TRUE(os_val["items"][2].isNull());
-
-  ::Json::Value roundtrip = static_cast<::Json::Value>(os_val);
-  EXPECT_EQ(roundtrip, root);
-  EXPECT_EQ(roundtrip["uint64_max"].type(), ::Json::uintValue);
-  EXPECT_EQ(roundtrip["integral_real"].type(), ::Json::realValue);
-  EXPECT_TRUE(std::signbit(roundtrip["negative_zero"].asDouble()));
-  EXPECT_EQ(roundtrip["with_nul"].asString(), value_with_nul);
-  EXPECT_EQ(roundtrip[key_with_nul].asString(), "nul key");
 }
 
 }  // namespace openscreen

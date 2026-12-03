@@ -14,12 +14,9 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
-
-#include "json/value.h"  // Temporary shim for embedder (Chromium) compatibility
 
 #define JSON_EXPAND_FIND_CONSTANT_ARGS(s) (s), ((s) + sizeof(s) - 1)
 
@@ -90,7 +87,6 @@ class Value {
   // Json::Value.
   Value();
   Value(ValueType type);          // NOLINT(runtime/explicit)
-  Value(::Json::ValueType type);  // NOLINT(runtime/explicit)
   Value(std::nullptr_t);          // NOLINT(runtime/explicit)
   Value(bool val);                // NOLINT(runtime/explicit)
   Value(int val);                 // NOLINT(runtime/explicit)
@@ -106,35 +102,6 @@ class Value {
   Value(std::string_view val);  // NOLINT(runtime/explicit)
   Value(Array val);             // NOLINT(runtime/explicit)
   Value(Object val);            // NOLINT(runtime/explicit)
-
-  // Temporary conversion shims for JsonCpp / Chromium compatibility. Both
-  // conversions copy the whole tree.
-  Value(const ::Json::Value& other);  // NOLINT(runtime/explicit)
-  operator ::Json::Value() const;
-
-  // Compares against a Json::Value without converting it. These only accept
-  // an exact Json::Value, so comparisons such as `value == 1` or
-  // `value["type"] == "OFFER"` are not ambiguous.
-  template <typename T,
-            typename = std::enable_if_t<std::is_same_v<T, ::Json::Value>>>
-  bool operator==(const T& other) const {
-    return EqualsJsonCpp(other);
-  }
-  template <typename T,
-            typename = std::enable_if_t<std::is_same_v<T, ::Json::Value>>>
-  bool operator!=(const T& other) const {
-    return !EqualsJsonCpp(other);
-  }
-  template <typename T,
-            typename = std::enable_if_t<std::is_same_v<T, ::Json::Value>>>
-  friend bool operator==(const T& lhs, const Value& rhs) {
-    return rhs.EqualsJsonCpp(lhs);
-  }
-  template <typename T,
-            typename = std::enable_if_t<std::is_same_v<T, ::Json::Value>>>
-  friend bool operator!=(const T& lhs, const Value& rhs) {
-    return !rhs.EqualsJsonCpp(lhs);
-  }
 
   // Comparison with primitives:
   bool operator==(const char* other) const {
@@ -241,7 +208,6 @@ class Value {
   bool isInt64() const;
   bool isUInt64() const;
   bool isNumeric() const;
-  bool EqualsJsonCpp(const ::Json::Value& other) const;
 
   using Storage = std::variant<std::monostate,
                                int64_t,
@@ -261,17 +227,10 @@ namespace openscreen {
 std::optional<int> MaybeGetInt(const json::Value& message,
                                const char* first,
                                const char* last);
-std::optional<int> MaybeGetInt(const ::Json::Value& message,
-                               const char* first,
-                               const char* last);
 
 std::optional<std::string_view> MaybeGetString(const json::Value& message);
-std::optional<std::string_view> MaybeGetString(const ::Json::Value& message);
 
 std::optional<std::string_view> MaybeGetString(const json::Value& message,
-                                               const char* first,
-                                               const char* last);
-std::optional<std::string_view> MaybeGetString(const ::Json::Value& message,
                                                const char* first,
                                                const char* last);
 

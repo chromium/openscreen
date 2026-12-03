@@ -42,7 +42,6 @@ if (!build_with_chromium) {
       "../../discovery:public",
       "../../platform",
       "../../platform:standalone_impl",
-      "../../third_party/jsoncpp",
       "../../util",
       "../common:certificate_boringssl",
       "../common:public",

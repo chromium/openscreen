@@ -317,7 +317,7 @@ TEST_F(ApplicationAgentTest, HandlesPings) {
 TEST_F(ApplicationAgentTest, HandlesPingsToTransportId) {
   EXPECT_CALL(*sender_inbound(), OnMessage(_, _))
       .WillOnce([](CastSocket*, CastMessage message) {
-        const Json::Value payload =
+        const json::Value payload =
             ValidateAndParseMessage(message, kPlatformTransportId,
                                     kPlatformSenderId, kHeartbeatNamespace);
         EXPECT_EQ(json::Parse(R"({"type":"PONG"})").value(), payload);
@@ -333,7 +333,7 @@ TEST_F(ApplicationAgentTest, HandlesPingsToTransportId) {
 TEST_F(ApplicationAgentTest, HandlesPingsWithBinaryPayload) {
   EXPECT_CALL(*sender_inbound(), OnMessage(_, _))
       .WillOnce([](CastSocket*, CastMessage message) {
-        const Json::Value payload =
+        const json::Value payload =
             ValidateAndParseMessage(message, kPlatformTransportId,
                                     kPlatformSenderId, kHeartbeatNamespace);
         EXPECT_EQ(json::Parse(R"({"type":"PONG"})").value(), payload);

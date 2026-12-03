@@ -7,7 +7,6 @@ include_rules = [
   '+cast/receiver',
   '+cast/sender',
   '+openssl',
-  '+json',
 ]
 
 specific_include_rules = {

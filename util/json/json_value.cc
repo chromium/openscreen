@@ -19,16 +19,6 @@
 
 namespace openscreen::json {
 
-// Value(::Json::ValueType) relies on the two enums having the same values.
-static_assert(static_cast<int>(ValueType::kNull) == ::Json::nullValue);
-static_assert(static_cast<int>(ValueType::kInt) == ::Json::intValue);
-static_assert(static_cast<int>(ValueType::kUInt) == ::Json::uintValue);
-static_assert(static_cast<int>(ValueType::kReal) == ::Json::realValue);
-static_assert(static_cast<int>(ValueType::kString) == ::Json::stringValue);
-static_assert(static_cast<int>(ValueType::kBoolean) == ::Json::booleanValue);
-static_assert(static_cast<int>(ValueType::kArray) == ::Json::arrayValue);
-static_assert(static_cast<int>(ValueType::kObject) == ::Json::objectValue);
-
 namespace {
 
 // 2^63 and 2^64. These are exact as doubles, unlike INT64_MAX and UINT64_MAX,
@@ -107,8 +97,6 @@ Value::Value(ValueType type) {
   }
 }
 
-Value::Value(::Json::ValueType type) : Value(static_cast<ValueType>(type)) {}
-
 Value::Value(std::nullptr_t) : storage_(std::monostate{}) {}
 
 Value::Value(bool val) : storage_(val) {}
@@ -164,168 +152,6 @@ Value& Value::operator=(Value&& other) noexcept {
 }
 
 Value::~Value() = default;
-
-Value::Value(const ::Json::Value& other) {
-  switch (other.type()) {
-    case ::Json::nullValue:
-      storage_ = std::monostate{};
-      break;
-    case ::Json::intValue:
-      storage_ = static_cast<int64_t>(other.asInt64());
-      break;
-    case ::Json::uintValue:
-      storage_ = static_cast<uint64_t>(other.asUInt64());
-      break;
-    case ::Json::realValue:
-      storage_ = other.asDouble();
-      break;
-    case ::Json::stringValue: {
-      const char* begin = nullptr;
-      const char* end = nullptr;
-      other.getString(&begin, &end);
-      storage_ = (begin && end >= begin) ? std::string(begin, end - begin)
-                                         : other.asString();
-      break;
-    }
-    case ::Json::booleanValue:
-      storage_ = other.asBool();
-      break;
-    case ::Json::arrayValue: {
-      // Place each element by its index, so that missing elements of a sparse
-      // JsonCpp array (older JsonCpp versions allow them) become null.
-      Array arr(other.size());
-      for (auto it = other.begin(); it != other.end(); ++it) {
-        const ::Json::ArrayIndex index = it.index();
-        OSP_CHECK_LT(index, arr.size());
-        arr[index] = Value(*it);
-      }
-      storage_ = std::move(arr);
-      break;
-    }
-    case ::Json::objectValue: {
-      Object obj;
-      for (auto it = other.begin(); it != other.end(); ++it) {
-        const char* end = nullptr;
-        const char* begin = it.memberName(&end);
-        std::string key = (begin && end >= begin)
-                              ? std::string(begin, end - begin)
-                              : it.name();
-        obj.emplace_hint(obj.end(), std::move(key), Value(*it));
-      }
-      storage_ = std::move(obj);
-      break;
-    }
-  }
-}
-
-Value::operator ::Json::Value() const {
-  switch (type()) {
-    case ValueType::kNull:
-      return ::Json::Value(::Json::nullValue);
-    case ValueType::kInt:
-      return ::Json::Value(
-          static_cast<::Json::Value::Int64>(std::get<int64_t>(storage_)));
-    case ValueType::kUInt:
-      return ::Json::Value(
-          static_cast<::Json::Value::UInt64>(std::get<uint64_t>(storage_)));
-    case ValueType::kReal:
-      return ::Json::Value(std::get<double>(storage_));
-    case ValueType::kString: {
-      const auto& s = std::get<std::string>(storage_);
-      return ::Json::Value(s.data(), s.data() + s.size());
-    }
-    case ValueType::kBoolean:
-      return ::Json::Value(std::get<bool>(storage_));
-    case ValueType::kArray: {
-      ::Json::Value arr(::Json::arrayValue);
-      const auto& vec = std::get<Array>(storage_);
-      for (const auto& item : vec) {
-        arr.append(static_cast<::Json::Value>(item));
-      }
-      return arr;
-    }
-    case ValueType::kObject: {
-      ::Json::Value obj(::Json::objectValue);
-      const auto& map = std::get<Object>(storage_);
-      for (const auto& [k, v] : map) {
-        obj[k] = static_cast<::Json::Value>(v);
-      }
-      return obj;
-    }
-  }
-  return ::Json::Value(::Json::nullValue);
-}
-
-bool Value::EqualsJsonCpp(const ::Json::Value& other) const {
-  // This must give the same answer as `*this == Value(other)`, without
-  // building the copy.
-  switch (other.type()) {
-    case ::Json::nullValue:
-      return isNull();
-    case ::Json::intValue: {
-      const int64_t* val = std::get_if<int64_t>(&storage_);
-      return val && *val == other.asInt64();
-    }
-    case ::Json::uintValue: {
-      const uint64_t* val = std::get_if<uint64_t>(&storage_);
-      return val && *val == other.asUInt64();
-    }
-    case ::Json::realValue: {
-      const double* val = std::get_if<double>(&storage_);
-      return val && *val == other.asDouble();
-    }
-    case ::Json::stringValue: {
-      const std::string* val = std::get_if<std::string>(&storage_);
-      if (!val) {
-        return false;
-      }
-      const char* begin = nullptr;
-      const char* end = nullptr;
-      other.getString(&begin, &end);
-      const std::string_view other_string =
-          (begin && end >= begin) ? std::string_view(begin, end - begin)
-                                  : std::string_view();
-      return *val == other_string;
-    }
-    case ::Json::booleanValue: {
-      const bool* val = std::get_if<bool>(&storage_);
-      return val && *val == other.asBool();
-    }
-    case ::Json::arrayValue: {
-      const Array* arr = std::get_if<Array>(&storage_);
-      if (!arr || arr->size() != other.size()) {
-        return false;
-      }
-      for (::Json::ArrayIndex i = 0; i < other.size(); ++i) {
-        // The const Json::Value::operator[] returns null for missing elements
-        // of a sparse array, which matches the conversion above.
-        if (!(*arr)[i].EqualsJsonCpp(other[i])) {
-          return false;
-        }
-      }
-      return true;
-    }
-    case ::Json::objectValue: {
-      const Object* obj = std::get_if<Object>(&storage_);
-      if (!obj || obj->size() != other.size()) {
-        return false;
-      }
-      for (auto it = other.begin(); it != other.end(); ++it) {
-        const char* end = nullptr;
-        const char* begin = it.memberName(&end);
-        if (!begin || end < begin) {
-          return false;
-        }
-        const auto found = obj->find(std::string_view(begin, end - begin));
-        if (found == obj->end() || !found->second.EqualsJsonCpp(*it)) {
-          return false;
-        }
-      }
-      return true;
-    }
-  }
-  return false;
-}
 
 ValueType Value::type() const {
   switch (storage_.index()) {
@@ -875,9 +701,7 @@ bool Value::operator!=(const Value& other) const {
 }
 
 std::ostream& operator<<(std::ostream& os, const Value& val) {
-  // TODO(crbug.com/577078424): Serialize json::Value directly once Stringify()
-  // takes a json::Value, instead of copying it into a Json::Value.
-  ErrorOr<std::string> str = Stringify(static_cast<::Json::Value>(val));
+  ErrorOr<std::string> str = Stringify(val);
   if (str) {
     os << str.value();
   } else {
@@ -900,34 +724,11 @@ std::optional<int> MaybeGetInt(const json::Value& message,
   return value->asInt();
 }
 
-std::optional<int> MaybeGetInt(const ::Json::Value& message,
-                               const char* first,
-                               const char* last) {
-  const ::Json::Value* value = message.find(first, last);
-  std::optional<int> result;
-  if (value && value->isInt()) {
-    result = value->asInt();
-  }
-  return result;
-}
-
 std::optional<std::string_view> MaybeGetString(const json::Value& message) {
   const char* begin = nullptr;
   const char* end = nullptr;
   if (message.getString(&begin, &end) && begin && end >= begin) {
     return std::string_view(begin, end - begin);
-  }
-  return std::nullopt;
-}
-
-std::optional<std::string_view> MaybeGetString(const ::Json::Value& message) {
-  if (message.isString()) {
-    const char* begin = nullptr;
-    const char* end = nullptr;
-    message.getString(&begin, &end);
-    if (begin && end >= begin) {
-      return std::string_view(begin, end - begin);
-    }
   }
   return std::nullopt;
 }
@@ -940,17 +741,6 @@ std::optional<std::string_view> MaybeGetString(const json::Value& message,
     return std::nullopt;
   }
   return MaybeGetString(*value);
-}
-
-std::optional<std::string_view> MaybeGetString(const ::Json::Value& message,
-                                               const char* first,
-                                               const char* last) {
-  const ::Json::Value* value = message.find(first, last);
-  std::optional<std::string_view> result;
-  if (value && value->isString()) {
-    return MaybeGetString(*value);
-  }
-  return result;
 }
 
 }  // namespace openscreen

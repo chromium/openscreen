@@ -42,7 +42,6 @@ openscreen_shared_library("cast_sender_python_bindings") {
     "//platform:standalone_impl",
     "//third_party/abseil",
     "//third_party/boringssl",
-    "//third_party/jsoncpp",
     "//third_party/protobuf:protobuf_lite",
     "//third_party/pybind11",
     "//util",

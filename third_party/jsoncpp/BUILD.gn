@@ -6,6 +6,10 @@ import("//build_overrides/build.gni")
 
 if (build_with_chromium) {
   source_set("jsoncpp") {
+    visibility = [
+      "../..:gn_all",
+      "../../util",
+    ]
     public_deps = [ "//third_party/jsoncpp" ]
   }
 } else {
@@ -14,6 +18,10 @@ if (build_with_chromium) {
   }
 
   source_set("jsoncpp") {
+    visibility = [
+      "../..:gn_all",
+      "../../util",
+    ]
     sources = [
       "src/include/json/allocator.h",
       "src/include/json/config.h",

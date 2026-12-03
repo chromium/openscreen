@@ -45,7 +45,6 @@ if (use_json_serde) {
     sources = [ "json/serde_json.rs" ]
     cxx_bindings = [ "json/serde_json.rs" ]
     deps = [
-      "//third_party/jsoncpp",
       "//third_party/rust/serde/v1:lib",
       "//third_party/rust/serde_json_lenient/v0_2:lib",
     ]
@@ -117,6 +116,10 @@ openscreen_source_set("util") {
   deps = [
     "../third_party/boringssl",
 
+    # Only used by the jsoncpp backend for json::Parse() and json::Stringify().
+    # Keep it private: no other code should use jsoncpp types.
+    "../third_party/jsoncpp",
+
     # We do a clone of Chrome's modp_b64 in order to share their BUILD.gn
     # and license files, so this should always be an absolute reference.
     "//third_party/modp_b64",
@@ -135,7 +138,6 @@ openscreen_source_set("util") {
     "../platform:base",
     "../platform:logging",
     "../third_party/boringssl",
-    "../third_party/jsoncpp",
   ]
 
   public_configs = [
@@ -205,7 +207,6 @@ openscreen_source_set("unittests") {
     "../third_party/boringssl",
     "../third_party/googletest:gmock",
     "../third_party/googletest:gtest",
-    "../third_party/jsoncpp",
   ]
 
   if (is_linux) {
