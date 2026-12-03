@@ -322,6 +322,15 @@ void ReceiverImpl::OnReceivedRtpPacket(Clock::time_point arrival_time,
 
   // Ignore packets for frames the Receiver is no longer interested in.
   if (part->frame_id <= checkpoint_frame()) {
+    if (config_.stream_type == StreamType::kAudio &&
+        arrival_time >= last_rtcp_send_time_ + kNackFeedbackInterval) {
+      // The Sender is re-sending a frame that is already ACKed, so it most
+      // likely missed the ACK, and it may hold new frames until it gets one.
+      // Re-send the checkpoint rather than waiting on the 500 ms keepalive
+      // timer, unless an RTCP packet was just sent within the rate-limit
+      // interval (likely still in flight to the Sender).
+      ScheduleNackFeedback(last_rtcp_send_time_);
+    }
     RECEIVER_VLOG << "ignoring packet for frame " << part->frame_id
                   << " as it has been consumed or dropped already.";
     return;

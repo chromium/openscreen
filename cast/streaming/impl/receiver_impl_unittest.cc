@@ -91,6 +91,9 @@ static_assert(kRoundTripNetworkDelay < kTargetPlayoutDelay &&
                   kRoundTripNetworkDelay < kTargetPlayoutDelayChange,
               "Network delay must be smaller than target playout delay.");
 
+// Mirrors ReceiverImpl::kNackFeedbackInterval.
+constexpr milliseconds kNackFeedbackInterval(30);
+
 // An EncodedFrame for unit testing, one of a sequence of simulated frames, each
 // of 10 ms duration. The first frame will be a key frame; and any later frames
 // will be non-key, dependent on the prior frame. Frame 5 (the 6th frame in the
@@ -299,6 +302,7 @@ struct ReceiverOptions {
   bool allow_skipping = false;
   std::optional<std::chrono::milliseconds> receiver_proactive_pli_interval =
       std::nullopt;
+  StreamType stream_type = StreamType::kUnknown;
 };
 
 class ReceiverTest : public testing::Test {
@@ -319,7 +323,7 @@ class ReceiverTest : public testing::Test {
     SessionConfig config(
         kSenderSsrc, kReceiverSsrc, kRtpTimebase,
         /* .channels = */ 2, kTargetPlayoutDelay, kAesKey, kCastIvMask,
-        /* .is_pli_enabled = */ options.is_pli_enabled, StreamType::kUnknown,
+        /* .is_pli_enabled = */ options.is_pli_enabled, options.stream_type,
         /* .are_receiver_event_logs_enabled = */ true, options.allow_skipping);
     config.receiver_proactive_pli_interval =
         options.receiver_proactive_pli_interval;
@@ -1219,7 +1223,6 @@ TEST_F(ReceiverTest, SendsPeriodicNacksForIncompleteFrames) {
   // overriding the 500 ms keepalive scheduled by ExchangeInitialReportPackets()
   // (interval == 0), and continue re-arming at kNackFeedbackInterval inside
   // SendRtcp() on subsequent intervals (interval == 1, 2).
-  static constexpr milliseconds kNackFeedbackInterval(30);
   for (int interval = 0; interval < 3; ++interval) {
     EXPECT_CALL(*sender(), OnReceiverIsMissingPackets(expected_nacks)).Times(1);
     AdvanceClockAndRunTasks(kNackFeedbackInterval + (interval == 0
@@ -1227,6 +1230,172 @@ TEST_F(ReceiverTest, SendsPeriodicNacksForIncompleteFrames) {
                                                          : milliseconds(0)));
     testing::Mock::VerifyAndClearExpectations(sender());
   }
+}
+
+// Tests that a re-transmitted packet for a frame that was already ACKed and
+// consumed makes an audio Receiver re-send its checkpoint promptly, rather than
+// on the next kRtcpReportInterval (500 ms) keepalive. A Sender re-transmits
+// such a packet when it never got the ACK, and it may hold back new frames
+// until then.
+TEST_F(ReceiverTest, ReAcksPromptlyWhenPacketArrivesForConsumedFrame) {
+  ConstructReceiver({.stream_type = StreamType::kAudio});
+  const Clock::time_point start_time = FakeClock::now();
+  ExchangeInitialReportPackets(start_time);
+  for (int i = 0; i <= 2; ++i) {
+    ReceiveFrame(i, start_time, kTargetPlayoutDelay, kRoundTripNetworkDelay);
+  }
+  ConsumeAndVerifyFrames(0, 2, start_time);
+
+  // No RTCP packets are expected for a while, well short of the keepalive.
+  EXPECT_CALL(*sender(), OnReceiverCheckpoint(_, _)).Times(0);
+  AdvanceClockAndRunTasks(kRtcpReportInterval / 4);
+  testing::Mock::VerifyAndClearExpectations(sender());
+
+  // Re-transmit a packet of Frame 1, as if the Sender missed the ACK.
+  EXPECT_CALL(*sender(),
+              OnReceiverCheckpoint(FrameId::first() + 2, kTargetPlayoutDelay))
+      .Times(1);
+  sender()->SetFrameBeingSent(SimulatedFrame(start_time, 1));
+  sender()->SendRtpPackets({FramePacketId{0}});
+  AdvanceClockAndRunTasks(kRoundTripNetworkDelay + kNackFeedbackInterval);
+  testing::Mock::VerifyAndClearExpectations(sender());
+}
+
+// Tests that a redundant packet (e.g., a Sender's KICKSTART packet) for the
+// latest frame makes an audio Receiver re-send its checkpoint promptly, even
+// when all frames are complete and none are incomplete.
+TEST_F(ReceiverTest, ReAcksPromptlyOnRedundantPacketForLatestCompleteFrame) {
+  ConstructReceiver({.stream_type = StreamType::kAudio});
+  const Clock::time_point start_time = FakeClock::now();
+  ExchangeInitialReportPackets(start_time);
+  for (int i = 0; i <= 2; ++i) {
+    ReceiveFrame(i, start_time, kTargetPlayoutDelay, kRoundTripNetworkDelay);
+  }
+
+  EXPECT_CALL(*sender(), OnReceiverCheckpoint(_, _)).Times(0);
+  AdvanceClockAndRunTasks(kRtcpReportInterval / 4);
+  testing::Mock::VerifyAndClearExpectations(sender());
+
+  // Re-send the last packet of Frame 2, which is how a Sender kickstarts.
+  EXPECT_CALL(*sender(),
+              OnReceiverCheckpoint(FrameId::first() + 2, kTargetPlayoutDelay))
+      .Times(1);
+  sender()->SetFrameBeingSent(SimulatedFrame(start_time, 2));
+  sender()->SendRtpPackets({sender()->GetAllPacketIds().back()});
+  AdvanceClockAndRunTasks(kRoundTripNetworkDelay + kNackFeedbackInterval);
+  testing::Mock::VerifyAndClearExpectations(sender());
+}
+
+// Tests that a burst of packets for already-ACKed frames produces at most one
+// RTCP packet per kNackFeedbackInterval, and that the Receiver returns to the
+// kRtcpReportInterval keepalive once the burst ends.
+TEST_F(ReceiverTest, RateLimitsReAcksForBurstOfPacketsForAckedFrames) {
+  ConstructReceiver({.stream_type = StreamType::kAudio});
+  const Clock::time_point start_time = FakeClock::now();
+  ExchangeInitialReportPackets(start_time);
+  for (int i = 0; i <= 2; ++i) {
+    ReceiveFrame(i, start_time, kTargetPlayoutDelay, kRoundTripNetworkDelay);
+  }
+  ConsumeAndVerifyFrames(0, 2, start_time);
+  AdvanceClockAndRunTasks(kRtcpReportInterval / 4);
+
+  std::vector<Clock::time_point> ack_times;
+  EXPECT_CALL(*sender(),
+              OnReceiverCheckpoint(FrameId::first() + 2, kTargetPlayoutDelay))
+      .WillRepeatedly(
+          [&](FrameId, milliseconds) { ack_times.push_back(now()); });
+
+  // Re-send a packet for one of the frames every millisecond for 100 ms.
+  constexpr int kBurstPackets = 100;
+  const Clock::time_point burst_start = now();
+  sender()->SetFrameBeingSent(SimulatedFrame(start_time, 2));
+  for (int i = 0; i < kBurstPackets; ++i) {
+    sender()->SendRtpPackets({FramePacketId{0}});
+    AdvanceClockAndRunTasks(milliseconds(1));
+  }
+  AdvanceClockAndRunTasks(kNackFeedbackInterval + kRoundTripNetworkDelay);
+  testing::Mock::VerifyAndClearExpectations(sender());
+
+  ASSERT_FALSE(ack_times.empty());
+  EXPECT_LE(ack_times.front() - burst_start, kRoundTripNetworkDelay);
+  for (size_t i = 1; i < ack_times.size(); ++i) {
+    EXPECT_GE(ack_times[i] - ack_times[i - 1], kNackFeedbackInterval);
+  }
+  // One immediate re-ACK and at most one per interval during the burst, with
+  // no trailing re-ACK after the burst stops.
+  EXPECT_LE(ack_times.size(),
+            1 + static_cast<size_t>(milliseconds(kBurstPackets) /
+                                    kNackFeedbackInterval));
+
+  // With no more packets for ACKed frames, only the keepalive follows.
+  EXPECT_CALL(*sender(), OnReceiverCheckpoint(_, _)).Times(0);
+  AdvanceClockAndRunTasks(kRtcpReportInterval - 2 * kNackFeedbackInterval -
+                          kRoundTripNetworkDelay);
+  testing::Mock::VerifyAndClearExpectations(sender());
+  EXPECT_CALL(*sender(),
+              OnReceiverCheckpoint(FrameId::first() + 2, kTargetPlayoutDelay))
+      .Times(1);
+  AdvanceClockAndRunTasks(kRtcpReportInterval / 2);
+  testing::Mock::VerifyAndClearExpectations(sender());
+}
+
+// Tests that a packet for an already-ACKed frame arriving within
+// kNackFeedbackInterval of the last RTCP packet does not schedule a delayed
+// re-ACK (the ACK just sent is likely still in flight to the Sender).
+TEST_F(ReceiverTest, IgnoresPacketForConsumedFrameWithinRateLimit) {
+  ConstructReceiver({.stream_type = StreamType::kAudio});
+  const Clock::time_point start_time = FakeClock::now();
+  ExchangeInitialReportPackets(start_time);
+  for (int i = 0; i <= 2; ++i) {
+    ReceiveFrame(i, start_time, kTargetPlayoutDelay, kRoundTripNetworkDelay);
+  }
+  ConsumeAndVerifyFrames(0, 2, start_time);
+
+  // Re-transmit shortly after Frame 2's ACK, well within kNackFeedbackInterval.
+  EXPECT_CALL(*sender(), OnReceiverCheckpoint(_, _)).Times(0);
+  sender()->SetFrameBeingSent(SimulatedFrame(start_time, 1));
+  sender()->SendRtpPackets({FramePacketId{0}});
+  AdvanceClockAndRunTasks(kRtcpReportInterval / 2);
+  testing::Mock::VerifyAndClearExpectations(sender());
+}
+
+// Tests that a video Receiver does not re-ACK packets for already-ACKed frames.
+TEST_F(ReceiverTest, VideoReceiverIgnoresPacketForConsumedFrame) {
+  ConstructReceiver({.stream_type = StreamType::kVideo});
+  const Clock::time_point start_time = FakeClock::now();
+  ExchangeInitialReportPackets(start_time);
+  for (int i = 0; i <= 2; ++i) {
+    ReceiveFrame(i, start_time, kTargetPlayoutDelay, kRoundTripNetworkDelay);
+  }
+  ConsumeAndVerifyFrames(0, 2, start_time);
+
+  EXPECT_CALL(*sender(), OnReceiverCheckpoint(_, _)).Times(0);
+  AdvanceClockAndRunTasks(kRtcpReportInterval / 4);
+  sender()->SetFrameBeingSent(SimulatedFrame(start_time, 1));
+  sender()->SendRtpPackets({FramePacketId{0}});
+  AdvanceClockAndRunTasks(kRoundTripNetworkDelay + kNackFeedbackInterval);
+  testing::Mock::VerifyAndClearExpectations(sender());
+}
+
+// Tests that, without any packets for already-ACKed frames, an audio Receiver
+// sends no RTCP packets other than the kRtcpReportInterval keepalive.
+TEST_F(ReceiverTest, SendsOnlyKeepaliveRtcpWhenNoPacketsForAckedFrames) {
+  ConstructReceiver({.stream_type = StreamType::kAudio});
+  const Clock::time_point start_time = FakeClock::now();
+  ExchangeInitialReportPackets(start_time);
+  for (int i = 0; i <= 2; ++i) {
+    ReceiveFrame(i, start_time, kTargetPlayoutDelay, kRoundTripNetworkDelay);
+  }
+  ConsumeAndVerifyFrames(0, 2, start_time);
+
+  EXPECT_CALL(*sender(), OnReceiverCheckpoint(_, _)).Times(0);
+  AdvanceClockAndRunTasks(kRtcpReportInterval - kRoundTripNetworkDelay);
+  testing::Mock::VerifyAndClearExpectations(sender());
+  EXPECT_CALL(*sender(),
+              OnReceiverCheckpoint(FrameId::first() + 2, kTargetPlayoutDelay))
+      .Times(1);
+  AdvanceClockAndRunTasks(2 * kRoundTripNetworkDelay);
+  testing::Mock::VerifyAndClearExpectations(sender());
 }
 
 // Verifies that a playout event is correctly reported to the sender.

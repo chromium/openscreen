@@ -663,6 +663,7 @@ TEST_F(ReceiverSessionTest, CanNegotiateWithDefaultConstraints) {
         EXPECT_EQ(cr.audio_receiver->config().receiver_ssrc, 19088748u);
         EXPECT_EQ(cr.audio_receiver->config().channels, 2);
         EXPECT_EQ(cr.audio_receiver->config().rtp_timebase, 48000);
+        EXPECT_EQ(cr.audio_receiver->config().stream_type, StreamType::kAudio);
 
         // We should have chosen opus
         EXPECT_EQ(cr.audio_config.codec, AudioCodec::kOpus);
@@ -672,6 +673,7 @@ TEST_F(ReceiverSessionTest, CanNegotiateWithDefaultConstraints) {
         EXPECT_EQ(cr.video_receiver->config().receiver_ssrc, 19088746u);
         EXPECT_EQ(cr.video_receiver->config().channels, 1);
         EXPECT_EQ(cr.video_receiver->config().rtp_timebase, 90000);
+        EXPECT_EQ(cr.video_receiver->config().stream_type, StreamType::kVideo);
 
         // We should have chosen vp8
         EXPECT_EQ(cr.video_config.codec, VideoCodec::kVp8);

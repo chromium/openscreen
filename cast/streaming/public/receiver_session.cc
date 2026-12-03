@@ -532,7 +532,10 @@ std::unique_ptr<Receiver> ReceiverSession::ConstructReceiver(
   SessionConfig config(stream.ssrc, stream.ssrc + 1, stream.rtp_timebase,
                        stream.channels, stream.target_delay, stream.aes_key,
                        stream.aes_iv_mask, /* is_pli_enabled */ true,
-                       StreamType::kUnknown, stream.receiver_rtcp_event_log);
+                       stream.type == Stream::Type::kAudioSource
+                           ? StreamType::kAudio
+                           : StreamType::kVideo,
+                       stream.receiver_rtcp_event_log);
   if (!config.IsValid()) {
     return nullptr;
   }
