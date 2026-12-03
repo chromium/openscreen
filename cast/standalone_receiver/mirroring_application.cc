@@ -16,6 +16,8 @@
 #include "cast/streaming/public/receiver_constraints.h"
 #include "cast/streaming/public/receiver_session.h"
 #include "platform/api/task_runner.h"
+#include "platform/api/web_transport.h"
+#include "platform/base/byte_span.h"
 #include "util/osp_logging.h"
 
 namespace openscreen::cast {
@@ -29,13 +31,15 @@ MirroringApplication::MirroringApplication(TaskRunner& task_runner,
                                            const IPAddress& interface_address,
                                            ApplicationAgent& agent,
                                            bool enable_dscp,
-                                           bool enable_input_events)
+                                           bool enable_input_events,
+                                           bool enable_data_channels)
     : task_runner_(task_runner),
       interface_address_(interface_address),
       app_ids_(GetCastStreamingAppIds()),
       agent_(agent),
       enable_dscp_(enable_dscp),
-      enable_input_events_(enable_input_events) {
+      enable_input_events_(enable_input_events),
+      enable_data_channels_(enable_data_channels) {
   agent_->RegisterApplication(this);
 }
 
@@ -75,6 +79,9 @@ bool MirroringApplication::Launch(const std::string& app_id,
   constraints.remoting = std::make_unique<RemotingConstraints>();
   constraints.enable_dscp = enable_dscp_;
   constraints.supports_input_events = enable_input_events_;
+  if (enable_data_channels_) {
+    constraints.create_web_transport_server = &WebTransportServer::Create;
+  }
   current_session_ = std::make_unique<ReceiverSession>(
       *controller_, *environment_, *message_port, std::move(constraints));
 
@@ -107,6 +114,7 @@ void MirroringApplication::Stop() {
       current_session_->SetCustomMessageHandler(ns, nullptr);
     }
   }
+  data_channel_.reset();
   current_session_.reset();
   controller_.reset();
   environment_.reset();
@@ -181,6 +189,28 @@ void MirroringApplication::SendMessage(std::string_view destination_id,
   if (!error.ok()) {
     OSP_LOG_ERROR << "Failed to send message: " << error;
   }
+}
+
+void MirroringApplication::OnNewDataChannel(
+    std::unique_ptr<DataChannel> channel) {
+  OSP_LOG_INFO << "[MirroringApplication] Received new dynamic data channel: "
+               << channel->label();
+  data_channel_ = std::move(channel);
+  data_channel_->SetDelegate(this);
+}
+
+void MirroringApplication::OnMessage(ByteView data) {
+  OSP_LOG_INFO << "[MirroringApplication] DataChannel message received: "
+               << ByteViewToString(data);
+}
+
+void MirroringApplication::OnStateChange(DataChannel::State state) {
+  OSP_LOG_INFO << "[MirroringApplication] DataChannel state changed to: "
+               << static_cast<int>(state);
+}
+
+void MirroringApplication::OnWriteReady() {
+  OSP_LOG_INFO << "[MirroringApplication] DataChannel is ready to write";
 }
 
 }  // namespace openscreen::cast

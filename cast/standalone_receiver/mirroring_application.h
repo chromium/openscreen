@@ -13,6 +13,8 @@
 
 #include "cast/receiver/application_agent.h"
 #include "cast/standalone_receiver/streaming_playback_controller.h"
+#include "cast/streaming/public/data_channel.h"
+#include "cast/streaming/public/receiver_session.h"
 #include "platform/base/error.h"
 #include "platform/base/ip_address.h"
 #include "util/raw_ref.h"
@@ -25,19 +27,20 @@ class TaskRunner;
 namespace cast {
 
 class MessagePort;
-class ReceiverSession;
 
 // Implements a basic Cast V2 Mirroring Application which, at launch time,
 // bootstraps a ReceiverSession and StreamingPlaybackController, which set-up
 // and manage the media data streaming and play it out in an on-screen window.
 class MirroringApplication final : public ApplicationAgent::Application,
-                                   public StreamingPlaybackController::Client {
+                                   public StreamingPlaybackController::Client,
+                                   public DataChannel::Delegate {
  public:
   MirroringApplication(TaskRunner& task_runner,
                        const IPAddress& interface_address,
                        ApplicationAgent& agent,
                        bool enable_dscp,
-                       bool enable_input_events);
+                       bool enable_input_events,
+                       bool enable_data_channels);
 
   ~MirroringApplication() final;
 
@@ -54,6 +57,12 @@ class MirroringApplication final : public ApplicationAgent::Application,
   // StreamingPlaybackController::Client overrides
   void OnPlaybackError(StreamingPlaybackController* controller,
                        const Error& error) final;
+  void OnNewDataChannel(std::unique_ptr<DataChannel> channel) final;
+
+  // DataChannel::Delegate overrides.
+  void OnMessage(ByteView data) override;
+  void OnStateChange(DataChannel::State state) override;
+  void OnWriteReady() override;
 
   void AddCustomNamespace(std::string_view message_namespace);
   void RemoveCustomNamespace(std::string_view message_namespace);
@@ -76,6 +85,7 @@ class MirroringApplication final : public ApplicationAgent::Application,
   const raw_ref<ApplicationAgent> agent_;
   const bool enable_dscp_;
   const bool enable_input_events_;
+  const bool enable_data_channels_;
 
   std::vector<std::string> custom_namespaces_;
   std::vector<std::pair<std::string, CustomMessageCallback>>
@@ -85,6 +95,7 @@ class MirroringApplication final : public ApplicationAgent::Application,
   std::unique_ptr<Environment> environment_;
   std::unique_ptr<StreamingPlaybackController> controller_;
   std::unique_ptr<ReceiverSession> current_session_;
+  std::unique_ptr<DataChannel> data_channel_;
 };
 
 }  // namespace cast

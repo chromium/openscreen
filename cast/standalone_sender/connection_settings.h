@@ -54,6 +54,9 @@ struct ConnectionSettings {
   // Whether input event API should be enabled for this session.
   bool enable_input_events = false;
 
+  // Whether WebTransport-backed DataChannels should be offered.
+  bool enable_data_channels = false;
+
   // Configuration details for when the media application has been pre-launched
   // on the receiver prior to initiating the streaming session. Thus, the
   // external caller is strictly responsible for managing and stopping the

@@ -19,6 +19,8 @@
 #include "cast/streaming/public/offer_messages.h"
 #include "cast/streaming/resolution.h"
 #include "platform/api/tls_connection_factory.h"
+#include "platform/api/web_transport.h"
+#include "platform/base/byte_span.h"
 #include "util/json/json_helpers.h"
 #include "util/json/json_value.h"
 #include "util/trace_logging.h"
@@ -362,6 +364,9 @@ void LoopingFileCastAgent::CreateAndStartSession() {
       remote_connection_->peer_id,
       connection_settings_->use_android_rtp_hack,
       connection_settings_->enable_dscp};
+  if (connection_settings_->enable_data_channels) {
+    config.create_web_transport_client = &WebTransportClient::Create;
+  }
   current_session_ = std::make_unique<SenderSession>(std::move(config));
   current_session_->SetStatsClient(this);
   if (connection_settings_->enable_input_events) {
@@ -539,6 +544,7 @@ void LoopingFileCastAgent::Shutdown() {
   remoting_sender_.reset();
   current_negotiation_.reset();
   is_ready_for_remoting_ = false;
+  data_channel_.reset();
   if (current_session_) {
     OSP_LOG_INFO << "Stopping mirroring session...";
     current_session_.reset();
@@ -626,6 +632,62 @@ void LoopingFileCastAgent::RequestStop() {
 std::optional<Clock::time_point> LoopingFileCastAgent::GetStreamingStartTime()
     const {
   return file_sender_ ? file_sender_->GetStreamingStartTime() : std::nullopt;
+}
+
+void LoopingFileCastAgent::OnDataSessionOpened(const SenderSession* session,
+                                               DataSession& data_session) {
+  OSP_CHECK_EQ(session, current_session_.get());
+  auto channel_or_error =
+      data_session.CreateDataChannel("test-standalone-channel");
+  if (channel_or_error.is_value()) {
+    data_channel_ = std::move(channel_or_error.value());
+    data_channel_->SetDelegate(this);
+    OSP_LOG_INFO
+        << "Standalone Sender: Created dynamic DataChannel successfully!";
+  } else {
+    OSP_LOG_ERROR << "Standalone Sender: Failed to create dynamic DataChannel: "
+                  << channel_or_error.error();
+  }
+}
+
+void LoopingFileCastAgent::OnDataSessionClosed(const SenderSession* session,
+                                               const Error& error) {
+  OSP_LOG_INFO << "Standalone Sender: DataSession closed: " << error;
+  data_channel_.reset();
+}
+
+void LoopingFileCastAgent::OnMessage(ByteView data) {
+  OSP_LOG_INFO << "Standalone Sender: DataChannel message received: "
+               << ByteViewToString(data);
+}
+
+void LoopingFileCastAgent::OnStateChange(DataChannel::State state) {
+  OSP_LOG_INFO << "Standalone Sender: DataChannel state changed to: "
+               << static_cast<int>(state);
+  if (state == DataChannel::State::kOpen) {
+    task_runner_.PostTaskWithDelay(
+        [weak_this = weak_factory_.GetWeakPtr()]() {
+          if (!weak_this || !weak_this->data_channel_ ||
+              weak_this->data_channel_->state() != DataChannel::State::kOpen) {
+            return;
+          }
+          std::string msg = "Hello from Standalone Sender over WebTransport!";
+          const Error error =
+              weak_this->data_channel_->Send(ByteViewFromString(msg));
+          if (!error.ok()) {
+            OSP_LOG_WARN << "Standalone Sender: DataChannel send failed: "
+                         << error;
+            return;
+          }
+          OSP_LOG_INFO
+              << "Standalone Sender: Sent dynamic DataChannel message!";
+        },
+        std::chrono::seconds(2));
+  }
+}
+
+void LoopingFileCastAgent::OnWriteReady() {
+  OSP_LOG_INFO << "Standalone Sender: DataChannel is ready to write";
 }
 
 }  // namespace openscreen::cast

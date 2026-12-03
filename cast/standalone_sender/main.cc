@@ -91,6 +91,8 @@ options:
 
     -i, --enable-input-events: Enable receiving input events from the receiver.
 
+    -D, --enable-data-channels: Offer WebTransport-backed DataChannels.
+
 )";
 
   std::cerr << std::format(kTemplate, argv0, argv0, kDefaultCastPort,
@@ -144,6 +146,7 @@ struct Arguments {
   bool use_android_rtp_hack = false;
   bool use_remoting = false;
   bool enable_input_events = false;
+  bool enable_data_channels = false;
   bool is_verbose = false;
   VideoCodec codec = VideoCodec::kVp8;
   std::unique_ptr<TraceLoggingPlatform> trace_logger;
@@ -160,6 +163,7 @@ std::optional<Arguments> ParseArgs(int argc, char* argv[]) {
       {"codec", required_argument, nullptr, 'c'},
       {"developer-certificate", required_argument, nullptr, 'd'},
       {"enable-input-events", no_argument, nullptr, 'i'},
+      {"enable-data-channels", no_argument, nullptr, 'D'},
       {"help", no_argument, nullptr, 'h'},
       {"max-bitrate", required_argument, nullptr, 'm'},
       {"no-looping", no_argument, nullptr, 'n'},
@@ -174,7 +178,7 @@ std::optional<Arguments> ParseArgs(int argc, char* argv[]) {
 
   Arguments args;
   int ch = -1;
-  while ((ch = getopt_long(argc, argv, "ac:d:him:nqrtvP", kArgumentOptions,
+  while ((ch = getopt_long(argc, argv, "ac:d:hiDm:nqrtvP", kArgumentOptions,
                            nullptr)) != -1) {
     switch (ch) {
       case 'a':
@@ -197,6 +201,9 @@ std::optional<Arguments> ParseArgs(int argc, char* argv[]) {
         break;
       case 'i':
         args.enable_input_events = true;
+        break;
+      case 'D':
+        args.enable_data_channels = true;
         break;
       case 'q':
         args.enable_dscp = false;
@@ -302,7 +309,8 @@ int StandaloneSenderMain(int argc, char* argv[]) {
                          .should_loop_video = args->should_loop_video,
                          .codec = args->codec,
                          .enable_dscp = args->enable_dscp,
-                         .enable_input_events = args->enable_input_events});
+                         .enable_input_events = args->enable_input_events,
+                         .enable_data_channels = args->enable_data_channels});
   });
 
   // Run the event loop until SIGINT (e.g., CTRL-C at the console) or

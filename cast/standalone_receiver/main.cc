@@ -86,6 +86,8 @@ options:
 
     -i, --enable-input-events: Enable the Input event API (receiver-to-sender).
 
+    -D, --enable-data-channels: Accept WebTransport-backed DataChannels.
+
 )";
 
   std::cerr << std::format(kTemplate, argv0);
@@ -134,6 +136,7 @@ struct Arguments {
   bool enable_discovery = true;
   bool enable_dscp = true;
   bool enable_input_events = false;
+  bool enable_data_channels = false;
   std::string friendly_name = "Cast Standalone Receiver";
   bool should_generate_credentials = false;
   std::string model_name = "cast_standalone_receiver";
@@ -153,6 +156,7 @@ std::optional<Arguments> ParseArgs(int argc, char* argv[]) {
       {"disable-discovery", no_argument, nullptr, 'x'},
       {"disable-dscp", no_argument, nullptr, 'q'},
       {"enable-input-events", no_argument, nullptr, 'i'},
+      {"enable-data-channels", no_argument, nullptr, 'D'},
       {"friendly-name", required_argument, nullptr, 'f'},
       {"generate-credentials", no_argument, nullptr, 'g'},
       {"help", no_argument, nullptr, 'h'},
@@ -168,7 +172,7 @@ std::optional<Arguments> ParseArgs(int argc, char* argv[]) {
 
   Arguments args;
   int ch = -1;
-  while ((ch = getopt_long(argc, argv, "d:f:ghim:p:qtvxPr:", kArgumentOptions,
+  while ((ch = getopt_long(argc, argv, "d:f:ghiDm:p:qtvxPr:", kArgumentOptions,
                            nullptr)) != -1) {
     switch (ch) {
       case 'd':
@@ -184,6 +188,9 @@ std::optional<Arguments> ParseArgs(int argc, char* argv[]) {
         return {};
       case 'i':
         args.enable_input_events = true;
+        break;
+      case 'D':
+        args.enable_data_channels = true;
         break;
       case 'm':
         args.model_name = get_opt::optarg;
@@ -278,7 +285,7 @@ int RunStandaloneReceiver(int argc, char* argv[]) {
           raw_ref(*task_runner), interface, std::move(creds.value()),
           Uuid::GenerateRandomV4().AsLowercaseString(), args->friendly_name,
           args->model_name, args->enable_discovery, args->enable_dscp,
-          args->enable_input_events, args->port});
+          args->enable_input_events, args->enable_data_channels, args->port});
   PlatformClientPosix::ShutDown();
 
   return 0;

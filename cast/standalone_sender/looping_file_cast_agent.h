@@ -22,6 +22,7 @@
 #include "cast/standalone_sender/connection_settings.h"
 #include "cast/standalone_sender/file_sender.h"
 #include "cast/standalone_sender/remoting_sender.h"
+#include "cast/streaming/public/data_channel.h"
 #include "cast/streaming/public/environment.h"
 #include "cast/streaming/public/sender_session.h"
 #include "platform/api/time.h"
@@ -30,6 +31,7 @@
 #include "platform/impl/task_runner.h"
 #include "util/alarm.h"
 #include "util/scoped_wake_lock.h"
+#include "util/weak_ptr.h"
 
 namespace openscreen::json {
 class Value;
@@ -86,7 +88,8 @@ class LoopingFileCastAgent final
       public CastMessageHandler,
       public SenderSession::Client,
       public SenderStatsClient,
-      public RemotingSender::Client {
+      public RemotingSender::Client,
+      public DataChannel::Delegate {
  public:
   using ShutdownCallback = std::function<void()>;
   using EnvironmentFactory =
@@ -192,6 +195,15 @@ class LoopingFileCastAgent final
                     capture_recommendations::Recommendations
                         capture_recommendations) override;
   void OnError(const SenderSession* session, const Error& error) override;
+  void OnDataSessionOpened(const SenderSession* session,
+                           DataSession& data_session) override;
+  void OnDataSessionClosed(const SenderSession* session,
+                           const Error& error) override;
+
+  // DataChannel::Delegate overrides.
+  void OnMessage(ByteView data) override;
+  void OnStateChange(DataChannel::State state) override;
+  void OnWriteReady() override;
 
   // Input message handler.
   void OnInputMessage(InputMessage message);
@@ -249,6 +261,7 @@ class LoopingFileCastAgent final
   std::unique_ptr<Environment> environment_;
   std::unique_ptr<SenderSession> current_session_;
   std::unique_ptr<FileSender> file_sender_;
+  std::unique_ptr<DataChannel> data_channel_;
 
   // Remoting specific member variables.
   std::unique_ptr<RemotingSender> remoting_sender_;
@@ -285,6 +298,7 @@ class LoopingFileCastAgent final
   // the connection. Scoped to this object's lifetime: if this is destroyed
   // while the timeout is still pending, it is automatically canceled.
   Alarm stop_ack_timeout_;
+  WeakPtrFactory<LoopingFileCastAgent> weak_factory_{this};
 };
 
 }  // namespace openscreen::cast

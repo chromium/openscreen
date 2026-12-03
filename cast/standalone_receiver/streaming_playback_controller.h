@@ -29,6 +29,9 @@ class StreamingPlaybackController final : public ReceiverSession::Client {
     virtual void OnPlaybackError(StreamingPlaybackController* controller,
                                  const Error& error) = 0;
 
+    // Called when the sender opens a new data channel.
+    virtual void OnNewDataChannel(std::unique_ptr<DataChannel> channel) {}
+
    protected:
     virtual ~Client();
   };
@@ -51,6 +54,8 @@ class StreamingPlaybackController final : public ReceiverSession::Client {
   void OnReceiversDestroying(const ReceiverSession* session,
                              ReceiversDestroyingReason reason) override;
   void OnError(const ReceiverSession* session, const Error& error) override;
+  void OnNewDataChannel(const ReceiverSession* session,
+                        std::unique_ptr<DataChannel> channel) override;
 
  private:
   raw_ptr<StreamingPlaybackController::Client> client_;

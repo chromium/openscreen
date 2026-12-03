@@ -49,7 +49,8 @@ CastService::CastService(CastService::Configuration config)
                              local_endpoint_.address,
                              agent_,
                              config.enable_dscp,
-                             config.enable_input_events),
+                             config.enable_input_events,
+                             config.enable_data_channels),
       socket_factory_(agent_, *agent_.cast_socket_client()),
       connection_factory_(
           TlsConnectionFactory::CreateFactory(socket_factory_,

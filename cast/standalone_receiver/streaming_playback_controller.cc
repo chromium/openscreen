@@ -5,6 +5,7 @@
 #include "cast/standalone_receiver/streaming_playback_controller.h"
 
 #include <string>
+#include <utility>
 
 #if defined(CAST_STANDALONE_RECEIVER_HAVE_EXTERNAL_LIBS)
 #include "cast/standalone_receiver/sdl_audio_player.h"  // nogncheck
@@ -109,6 +110,12 @@ void StreamingPlaybackController::OnReceiversDestroying(
 void StreamingPlaybackController::OnError(const ReceiverSession* session,
                                           const Error& error) {
   client_->OnPlaybackError(this, error);
+}
+
+void StreamingPlaybackController::OnNewDataChannel(
+    const ReceiverSession* session,
+    std::unique_ptr<DataChannel> channel) {
+  client_->OnNewDataChannel(std::move(channel));
 }
 
 void StreamingPlaybackController::Initialize(

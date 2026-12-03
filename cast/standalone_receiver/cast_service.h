@@ -71,6 +71,9 @@ class CastService final : public discovery::ReportingClient {
     // Whether input event API should be enabled for this session.
     bool enable_input_events = false;
 
+    // Whether WebTransport-backed DataChannels should be accepted.
+    bool enable_data_channels = false;
+
     // The port to listen on (0 uses kDefaultCastServicePort).
     uint16_t port = 0;
   };
