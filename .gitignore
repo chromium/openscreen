@@ -22,10 +22,6 @@ tools/rust/
 yajsv
 yajsv.exe
 
-# Certificates & Keys
-osp/impl/quic/certificates/agent_certificate.crt
-osp/impl/quic/certificates/private_key.key
-
 # Generated, Temp, and Trace Files
 *.pftrace
 *.profdata

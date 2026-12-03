@@ -41,9 +41,6 @@
 	path = third_party/instrumented_libs
 	url = https://chromium.googlesource.com/chromium/third_party/instrumented_libraries
 	gclient-condition = not build_with_chromium
-[submodule "third_party/tinycbor/src"]
-	path = third_party/tinycbor/src
-	url = https://chromium.googlesource.com/external/github.com/intel/tinycbor
 [submodule "third_party/abseil/src"]
 	path = third_party/abseil/src
 	url = https://chromium.googlesource.com/external/github.com/abseil/abseil-cpp

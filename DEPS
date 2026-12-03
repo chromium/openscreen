@@ -95,10 +95,6 @@ vars = {
   # and whatever else without interference from each other.
   'instrumented_libs_revision': 'd15c278eed5d38d9acf2d8054cf37baba93cef8e',
   # Three lines of non-changing comments so that
-  # the commit queue can handle CLs rolling tinycbor
-  # and whatever else without interference from each other.
-  'tinycbor_revision': '56d325f6ed8f40d2ef136afcdf9183510a524549',
-  # Three lines of non-changing comments so that
   # the commit queue can handle CLs rolling abseil
   # and whatever else without interference from each other.
   'abseil_revision': '1fc748ff47859c3a041b9c2d7cfa5dfb22ae4ec6',
@@ -320,10 +316,6 @@ deps = {
       '@' + Var('instrumented_libs_revision'),
     'condition': 'not build_with_chromium',
   },
-
-  'third_party/tinycbor/src':
-    Var('chromium_git') + '/external/github.com/intel/tinycbor.git' +
-    '@' + Var('tinycbor_revision'),
 
   # Abseil recommends living at head; we take a revision from one of the LTS
   # tags.  Chromium has forked abseil for reasons and it seems to be rolled

@@ -16,4 +16,3 @@ per-file third_party/libfuzzer/src=*
 per-file third_party/libprotobuf-mutator/src=*
 per-file third_party/modp_b64=*
 per-file third_party/perfetto/src=*
-per-file third_party/tinycbor/src=*

@@ -50,13 +50,10 @@ group("gn_all") {
     "cast/common:public",
     "cast/receiver:channel",
     "cast/sender:channel",
-    "osp/msgs",
     "third_party/abseil",
     "third_party/boringssl",
     "third_party/googleurl",
     "third_party/jsoncpp",
-    "third_party/tinycbor",
-    "tools/cddl($host_toolchain)",
     "util",
   ]
 
@@ -67,13 +64,12 @@ group("gn_all") {
       "cast/streaming:sender",
       "discovery:dnssd",
       "discovery:public",
+      "osp/public",
       "platform",
     ]
     if (!build_with_chromium) {
       deps += [
         "cast/standalone_sender:cast_sender",
-        "osp",
-        "osp:osp_demo",
         "third_party/protobuf:protoc($host_toolchain)",
 
         # Quiche currently has an issue around logging macros on Windows.
@@ -114,10 +110,7 @@ openscreen_source_set("openscreen_unittests_all") {
     public_deps += [ "cast/test:make_crl_tests($host_toolchain)" ]
   }
   if (!build_with_chromium) {
-    public_deps += [
-      "cast/standalone_sender:unittests",
-      "osp/msgs:unittests",
-    ]
+    public_deps += [ "cast/standalone_sender:unittests" ]
     if (!is_win) {
       public_deps += [ "osp:unittests" ]
     }
@@ -126,6 +119,7 @@ openscreen_source_set("openscreen_unittests_all") {
     public_deps += [ "cast/standalone_sender/bindings/python:unittests" ]
   }
 }
+
 if (!build_with_chromium) {
   openscreen_executable("openscreen_unittests") {
     testonly = true
@@ -136,6 +130,7 @@ if (!build_with_chromium) {
     ]
   }
 }
+
 if (!build_with_chromium && is_posix) {
   openscreen_source_set("e2e_tests_all") {
     testonly = true
@@ -153,6 +148,7 @@ if (!build_with_chromium && is_posix) {
     ]
   }
 }
+
 if (!build_with_chromium) {
   openscreen_source_set("fuzzer_tests_all") {
     testonly = true

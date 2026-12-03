@@ -40,7 +40,6 @@ openscreen_source_set("dnssd") {
     "../cast/common:discovery_e2e_test",
     "../cast/standalone_receiver:*",
     "../cast/standalone_sender:*",
-    "../osp/impl",
   ]
   public = [ "dnssd/impl/service_dispatcher.h" ]
   sources = [
