@@ -138,10 +138,17 @@ DateTime JanuaryFirst2015() {
 
 // Returns 2037-03-01 00:00:00 UTC.
 //
-// This is so far in the future that the test chains in this unit-test should
-// all be invalid.
+// This is past notAfter for the test chains in this unit-test, but still within
+// the 15-year grace period for long-term certificates.
 DateTime MarchFirst2037() {
   return CreateDate(2037, 3, 1);
+}
+
+// Returns 2052-02-29 00:00:00 UTC.
+//
+// This is past both notAfter and the 15-year long-term expiry grace period.
+DateTime FebruaryTwentyNinth2052() {
+  return CreateDate(2052, 2, 29);
 }
 
 const std::string& GetSpecificTestDataPath() {
@@ -300,8 +307,8 @@ TEST(VerifyCastDeviceCertTest, Vizio) {
 }
 
 // Tests verifying a valid certificate chain of length 2 using expired
-// time points.
-TEST(VerifyCastDeviceCertTest, ChromecastGen2InvalidTime) {
+// time points, including the 15-year long-term expiry grace period.
+TEST(VerifyCastDeviceCertTest, ChromecastGen2ExpiryGracePeriodEnforced) {
   const std::string certs_file =
       GetSpecificTestDataPath() + "certificates/chromecast_gen2.pem";
 
@@ -316,9 +323,30 @@ TEST(VerifyCastDeviceCertTest, ChromecastGen2InvalidTime) {
           CastDeviceCertPolicy::kUnrestricted, certs_file, JanuaryFirst2015(),
           TRUST_STORE_BUILTIN, "");
 
-  // Use a time after notAfter.
-  RunTest(Error::Code::kErrCertsDateInvalid, "",
+  // Use a time after notAfter, but within the 15-year grace period.
+  RunTest(Error::Code::kNone, "3ZZAK6 FA8FCA3F0D35",
           CastDeviceCertPolicy::kUnrestricted, certs_file, MarchFirst2037(),
+          TRUST_STORE_BUILTIN, "");
+
+  // RFC 5280 leap second (second == 60) within the grace period succeeds.
+  DateTime leap_second_in_grace = MarchFirst2037();
+  leap_second_in_grace.hour = 23;
+  leap_second_in_grace.minute = 59;
+  leap_second_in_grace.second = 60;
+  RunTest(Error::Code::kNone, "3ZZAK6 FA8FCA3F0D35",
+          CastDeviceCertPolicy::kUnrestricted, certs_file, leap_second_in_grace,
+          TRUST_STORE_BUILTIN, "");
+
+  // Use a time after notAfter and beyond the 15-year grace period.
+  RunTest(Error::Code::kErrCertsDateInvalid, "",
+          CastDeviceCertPolicy::kUnrestricted, certs_file,
+          FebruaryTwentyNinth2052(), TRUST_STORE_BUILTIN, "");
+
+  // Out-of-range year (> 9999) is rejected cleanly without overflow.
+  DateTime invalid_year = MarchFirst2037();
+  invalid_year.year = 65535;
+  RunTest(Error::Code::kErrCertsDateInvalid, "",
+          CastDeviceCertPolicy::kUnrestricted, certs_file, invalid_year,
           TRUST_STORE_BUILTIN, "");
 }
 

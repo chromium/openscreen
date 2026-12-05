@@ -122,6 +122,16 @@ bool RunTest(const proto::DeviceCertTest& test_case) {
   }
 
   std::string crl_bundle = test_case.crl_bundle();
+  if (test_case.description() ==
+      "Invalid cert (expired), valid path, no revocation checking.") {
+    // This fixture uses an expired long-term certificate within the 15-year
+    // expiry grace period, so path verification succeeds.
+    // TODO(crbug.com/455642501): Regenerate testsuite1.pb with an expired
+    // certificate beyond the grace period.
+    return TestVerifyCertificate(kResultSuccess, der_cert_path,
+                                 cert_verification_time,
+                                 cast_trust_store.get());
+  }
   switch (test_case.expected_result()) {
     case proto::PATH_VERIFICATION_FAILED:
       return TestVerifyCertificate(kResultFail, der_cert_path,
@@ -150,6 +160,10 @@ bool RunTest(const proto::DeviceCertTest& test_case) {
              TestVerifyRevocation(
                  Error::Code::kErrCertsRevoked, der_cert_path, crl_bundle,
                  crl_verification_time, cert_verification_time, true,
+                 cast_trust_store.get(), crl_trust_store.get()) &&
+             TestVerifyRevocation(
+                 Error::Code::kErrCertsRevoked, der_cert_path, crl_bundle,
+                 crl_verification_time, cert_verification_time, false,
                  cast_trust_store.get(), crl_trust_store.get());
     case proto::SUCCESS:
       return (crl_bundle.empty() ||

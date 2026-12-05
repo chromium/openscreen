@@ -9,12 +9,16 @@
 #include <string.h>
 
 #include <algorithm>
+#include <chrono>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <utility>
 
 #include "cast/common/certificate/cast_crl.h"
 #include "cast/common/public/parsed_certificate.h"
 #include "cast/common/public/trust_store.h"
+#include "platform/base/byte_span.h"
 #include "util/osp_logging.h"
 
 namespace openscreen::cast {
@@ -26,6 +30,132 @@ static constexpr uint8_t kAudioOnlyPolicyBytes[] = {
     0x2B, 0x06, 0x01, 0x04, 0x01, 0xD6, 0x79, 0x02, 0x05, 0x02};
 static constexpr ByteView kAudioOnlyPolicyOid{&kAudioOnlyPolicyBytes[0],
                                               sizeof(kAudioOnlyPolicyBytes)};
+
+// RFC 5280 GeneralizedTime years are four decimal digits (0000..9999), which
+// also fits safely inside std::chrono::year and DateTime::year (uint16_t).
+constexpr uint16_t kMaxValidYear = 9999;
+
+std::optional<std::chrono::sys_seconds> DateTimeToSysSeconds(
+    const DateTime& date_time) {
+  if (date_time.year > kMaxValidYear || date_time.hour > 23 ||
+      date_time.minute > 59 || date_time.second > 60) {
+    return std::nullopt;
+  }
+  const std::chrono::year_month_day ymd{
+      std::chrono::year{static_cast<int>(date_time.year)},
+      std::chrono::month{static_cast<unsigned>(date_time.month)},
+      std::chrono::day{static_cast<unsigned>(date_time.day)}};
+  if (!ymd.ok()) {
+    return std::nullopt;
+  }
+  // RFC 5280 permits leap second 60 in UTCTime/GeneralizedTime; clamp to 59
+  // because std::chrono::sys_seconds (POSIX time) has no leap seconds.
+  const uint8_t second = date_time.second == 60 ? 59 : date_time.second;
+  return std::chrono::sys_days{ymd} + std::chrono::hours{date_time.hour} +
+         std::chrono::minutes{date_time.minute} + std::chrono::seconds{second};
+}
+
+std::optional<DateTime> SysSecondsToDateTime(
+    std::chrono::sys_seconds time_point) {
+  const std::chrono::sys_days days =
+      std::chrono::floor<std::chrono::days>(time_point);
+  const std::chrono::year_month_day ymd{days};
+  const int year = static_cast<int>(ymd.year());
+  if (!ymd.ok() || year < 0 || year > kMaxValidYear) {
+    return std::nullopt;
+  }
+  const std::chrono::hh_mm_ss<std::chrono::seconds> hms{time_point - days};
+  DateTime result;
+  result.year = static_cast<uint16_t>(year);
+  result.month = static_cast<uint8_t>(static_cast<unsigned>(ymd.month()));
+  result.day = static_cast<uint8_t>(static_cast<unsigned>(ymd.day()));
+  result.hour = static_cast<uint8_t>(hms.hours().count());
+  result.minute = static_cast<uint8_t>(hms.minutes().count());
+  result.second = static_cast<uint8_t>(hms.seconds().count());
+  return result;
+}
+
+// Computes an adjusted certificate validation date for expired long-term Cast
+// device certificates within the 15-year grace period (see b/416790717).
+// Returns std::nullopt if the chain does not qualify for the grace period.
+std::optional<DateTime> GetLongTermGracePeriodDate(
+    const std::vector<std::string>& der_certs,
+    const DateTime& time) {
+  if (der_certs.empty()) {
+    return std::nullopt;
+  }
+
+  const std::optional<std::chrono::sys_seconds> verification_time =
+      DateTimeToSysSeconds(time);
+  if (!verification_time) {
+    OSP_DLOG_WARN << "Invalid verification time while checking expiry grace "
+                     "period.";
+    return std::nullopt;
+  }
+
+  std::chrono::sys_seconds min_not_after = std::chrono::sys_seconds::max();
+  std::chrono::seconds min_validity_duration = std::chrono::seconds::max();
+  std::chrono::sys_seconds leaf_not_after;
+
+  for (size_t i = 0; i < der_certs.size(); ++i) {
+    ErrorOr<std::unique_ptr<ParsedCertificate>> parsed =
+        ParsedCertificate::ParseFromDER(ByteViewFromString(der_certs[i]));
+    if (!parsed) {
+      OSP_DLOG_WARN << "Failed to parse cert " << i
+                    << " while checking expiry grace period: "
+                    << parsed.error();
+      return std::nullopt;
+    }
+    ErrorOr<DateTime> maybe_not_before = parsed.value()->GetNotBeforeTime();
+    ErrorOr<DateTime> maybe_not_after = parsed.value()->GetNotAfterTime();
+    if (!maybe_not_before || !maybe_not_after) {
+      OSP_DLOG_WARN << "Failed to read validity times on cert " << i << ": "
+                    << (!maybe_not_before ? maybe_not_before.error()
+                                          : maybe_not_after.error());
+      return std::nullopt;
+    }
+    const std::optional<std::chrono::sys_seconds> not_before =
+        DateTimeToSysSeconds(maybe_not_before.value());
+    const std::optional<std::chrono::sys_seconds> not_after =
+        DateTimeToSysSeconds(maybe_not_after.value());
+    if (!not_before || !not_after) {
+      OSP_DLOG_WARN << "Out-of-range validity date on cert " << i
+                    << " while checking expiry grace period.";
+      return std::nullopt;
+    }
+
+    if (i == 0) {
+      leaf_not_after = *not_after;
+    }
+    min_not_after = std::min(min_not_after, *not_after);
+    min_validity_duration =
+        std::min(min_validity_duration, *not_after - *not_before);
+  }
+
+  // Long-term certificates have a validity duration greater than 5 years, and
+  // receive a 15-year grace period beyond the leaf certificate's notAfter date.
+  constexpr std::chrono::seconds kMinValidityDuration =
+      std::chrono::days{5 * 365};
+  constexpr std::chrono::seconds kMaxValidityDuration =
+      std::chrono::days{15 * 365};
+  constexpr std::chrono::seconds kGraceMargin = std::chrono::days{7};
+
+  // Guard leaf_not_after + kMaxValidityDuration against signed int64_t
+  // overflow on untrusted certificate timestamps.
+  if (leaf_not_after.time_since_epoch().count() >
+      std::numeric_limits<int64_t>::max() - kMaxValidityDuration.count()) {
+    return std::nullopt;
+  }
+  const std::chrono::sys_seconds max_validity_date =
+      leaf_not_after + kMaxValidityDuration;
+
+  if (min_not_after <= *verification_time &&
+      *verification_time <= max_validity_date &&
+      min_validity_duration > kMinValidityDuration) {
+    return SysSecondsToDateTime(min_not_after - kGraceMargin);
+  }
+  return std::nullopt;
+}
 
 CastDeviceCertPolicy GetAudioPolicy(
     const std::vector<const ParsedCertificate*>& path) {
@@ -73,6 +203,21 @@ Error VerifyDeviceCert(const std::vector<std::string>& der_certs,
 
   ErrorOr<TrustStore::CertificatePathResult> maybe_result_path =
       trust_store->FindCertificatePath(der_certs, time);
+  // Legacy Cast devices shipped with long-term (>5-year) device certificates
+  // that cannot be rotated easily in the field (b/416790717). If path
+  // validation failed only on expiry, retry at min_not_after - 7 days when
+  // `time` is within the 15-year grace window. Revocation below is still
+  // checked against the real `time`.
+  // TODO(crbug.com/455642501): Parse `der_certs` once before
+  // FindCertificatePath so this fallback does not re-parse the chain.
+  if (!maybe_result_path &&
+      maybe_result_path.error().code() == Error::Code::kErrCertsDateInvalid) {
+    if (const std::optional<DateTime> grace_time =
+            GetLongTermGracePeriodDate(der_certs, time)) {
+      maybe_result_path =
+          trust_store->FindCertificatePath(der_certs, *grace_time);
+    }
+  }
   if (!maybe_result_path) {
     return maybe_result_path.error();
   }
@@ -83,8 +228,7 @@ Error VerifyDeviceCert(const std::vector<std::string>& der_certs,
     raw_path.push_back(cert.get());
   }
 
-  if (crl_policy == CRLPolicy::kCrlRequired &&
-      !crl->CheckRevocation(raw_path, time)) {
+  if (crl && !crl->CheckRevocation(raw_path, time)) {
     return Error::Code::kErrCertsRevoked;
   }
 
