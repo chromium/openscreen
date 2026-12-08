@@ -716,9 +716,10 @@ TEST_F(ReceiverTest, EatsItsFill) {
   testing::Mock::VerifyAndClearExpectations(consumer());
 }
 
-// Tests that incomplete frames that would be played-out too late are dropped,
-// but only as inter-frame data dependency requirements permit, and only if no
-// target playout delay change information would have been missed.
+// Tests that incomplete frames whose packet 0 is missing are dropped once a
+// later independent key frame is complete and its playout deadline has passed,
+// advancing the checkpoint past the skipped frames and delivering the key frame
+// and subsequent frames.
 TEST_F(ReceiverTest, DropsLateFrames) {
   const Clock::time_point start_time = FakeClock::now();
   ExchangeInitialReportPackets(start_time);
@@ -735,7 +736,9 @@ TEST_F(ReceiverTest, DropsLateFrames) {
   // In this test there are eight frames total:
   //   - Frame 0: Key frame.
   //   - Frames 1-4: Non-key frames.
-  //   - Frame 5: Non-key frame that contains a target playout delay change.
+  //   - Frame 5: Non-key frame that contains a target playout delay change in
+  //     packet 0 (which is never received, so the Receiver keeps
+  //     `kTargetPlayoutDelay`).
   //   - Frame 6: Key frame.
   //   - Frame 7: Non-key frame.
   ASSERT_EQ(SimulatedFrame::kPlayoutChangeAtFrame, 5);
@@ -766,16 +769,15 @@ TEST_F(ReceiverTest, DropsLateFrames) {
   testing::Mock::VerifyAndClearExpectations(sender());
   EXPECT_FALSE(receiver()->AdvanceToNextFrame().has_value());
 
-  // Send all the packets of Frame 6 (the second key frame) and Frame 7. The
-  // Receiver still cannot drop any frames because it has not seen packet 0 of
-  // every prior frame. In other words, it cannot ignore any possibility of a
-  // target playout delay change from the Sender.
-  EXPECT_CALL(*consumer(), OnFramesReady(_)).Times(0);
+  // Send all the packets of Frame 6 (the second key frame) and Frame 7.
+  // Because Frame 6's playout deadline has already passed (due to the 3-second
+  // player processing time), the Receiver skips the incomplete Frames 0-5 even
+  // though their packet 0 was never received, notifies the consumer, and
+  // advances the checkpoint past Frame 7 with `kTargetPlayoutDelay`.
+  EXPECT_CALL(*consumer(), OnFramesReady(Gt(0))).Times(1);
   EXPECT_CALL(*sender(),
-              OnReceiverCheckpoint(FrameId::leader(), kTargetPlayoutDelay))
-      .Times(AtLeast(0));
-  EXPECT_CALL(*sender(), OnReceiverCheckpoint(Gt(FrameId::leader()), _))
-      .Times(0);
+              OnReceiverCheckpoint(FrameId::first() + 7, kTargetPlayoutDelay))
+      .Times(1);
   for (int i = 6; i <= 7; ++i) {
     sender()->SetFrameBeingSent(frames[i]);
     sender()->SendRtpPackets(sender()->GetAllPacketIds());
@@ -783,45 +785,8 @@ TEST_F(ReceiverTest, DropsLateFrames) {
   AdvanceClockAndRunTasks(kRoundTripNetworkDelay);
   testing::Mock::VerifyAndClearExpectations(consumer());
   testing::Mock::VerifyAndClearExpectations(sender());
-  EXPECT_FALSE(receiver()->AdvanceToNextFrame().has_value());
 
-  // Send packet 0 for all but Frame 5, which contains a target playout delay
-  // change. All but the last two frames will still be incomplete. The Receiver
-  // still cannot drop any frames because it doesn't know whether Frame 5 had a
-  // target playout delay change.
-  EXPECT_CALL(*consumer(), OnFramesReady(_)).Times(0);
-  EXPECT_CALL(*sender(),
-              OnReceiverCheckpoint(FrameId::leader(), kTargetPlayoutDelay))
-      .Times(AtLeast(0));
-  EXPECT_CALL(*sender(), OnReceiverCheckpoint(Gt(FrameId::leader()), _))
-      .Times(0);
-  for (int i = 0; i <= 7; ++i) {
-    if (i == 5) {
-      continue;
-    }
-    sender()->SetFrameBeingSent(frames[i]);
-    sender()->SendRtpPackets({FramePacketId{0}});
-  }
-  AdvanceClockAndRunTasks(kRoundTripNetworkDelay);
-  testing::Mock::VerifyAndClearExpectations(consumer());
-  testing::Mock::VerifyAndClearExpectations(sender());
-  EXPECT_FALSE(receiver()->AdvanceToNextFrame().has_value());
-
-  // Finally, send packet 0 for Frame 5. Now, the Receiver will drop every frame
-  // before the completely-received second key frame, as they are all still
-  // incomplete and will play-out too late. When it drops the frames, it will
-  // notify the sender of the new checkpoint so that it stops trying to
-  // re-transmit the dropped frames.
-  EXPECT_CALL(*consumer(), OnFramesReady(Gt(0))).Times(1);
-  EXPECT_CALL(*sender(), OnReceiverCheckpoint(FrameId::first() + 7,
-                                              kTargetPlayoutDelayChange))
-      .Times(1);
-  sender()->SetFrameBeingSent(frames[5]);
-  sender()->SendRtpPackets({FramePacketId{0}});
-  AdvanceClockAndRunTasks(kRoundTripNetworkDelay);
-  // Note: Consuming Frame 6 will trigger the checkpoint advancement, since the
-  // call to AdvanceToNextFrame() contains the frame skipping/dropping logic.
-  ConsumeAndVerifyFrame(frames[6]);
+  ConsumeAndVerifyFrame(frames[6], kTargetPlayoutDelay);
   testing::Mock::VerifyAndClearExpectations(consumer());
   testing::Mock::VerifyAndClearExpectations(sender());
 
@@ -835,7 +800,78 @@ TEST_F(ReceiverTest, DropsLateFrames) {
   // advancement.
   EXPECT_CALL(*consumer(), OnFramesReady(_)).Times(0);
   EXPECT_CALL(*sender(), OnReceiverCheckpoint(_, _)).Times(0);
-  ConsumeAndVerifyFrame(frames[7]);
+  ConsumeAndVerifyFrame(frames[7], kTargetPlayoutDelay);
+  AdvanceClockAndRunTasks(kOneWayNetworkDelay);
+  testing::Mock::VerifyAndClearExpectations(consumer());
+  testing::Mock::VerifyAndClearExpectations(sender());
+}
+
+// Tests that when incomplete prior frames have packet 0 received (including a
+// target playout delay change on Frame 5), they are dropped once late and the
+// new playout delay is applied to the subsequent key frame and reported in the
+// checkpoint.
+TEST_F(ReceiverTest, DropsLateFramesWithKnownCaptureTimeAndPlayoutDelayChange) {
+  const Clock::time_point start_time = FakeClock::now();
+  ExchangeInitialReportPackets(start_time);
+
+  // Set a large estimated player processing time so every frame is already
+  // late.
+  receiver()->SetPlayerProcessingTime(seconds(3));
+  expected_player_processing_time_ = seconds(3);
+
+  ASSERT_EQ(SimulatedFrame::kPlayoutChangeAtFrame, 5);
+  SimulatedFrame frames[8] = {{start_time, 0}, {start_time, 1}, {start_time, 2},
+                              {start_time, 3}, {start_time, 4}, {start_time, 5},
+                              {start_time, 6}, {start_time, 7}};
+  frames[6].dependency = EncodedFrame::Dependency::kKeyFrame;
+  frames[6].referenced_frame_id = frames[6].frame_id;
+
+  // Send only packet 0 of Frames 0-5 so that each frame stays incomplete while
+  // having `estimated_capture_time` populated (and Frame 5 records
+  // `kTargetPlayoutDelayChange`).
+  EXPECT_CALL(*consumer(), OnFramesReady(_)).Times(0);
+  EXPECT_CALL(*sender(),
+              OnReceiverCheckpoint(FrameId::leader(), kTargetPlayoutDelay))
+      .Times(AtLeast(0));
+  EXPECT_CALL(*sender(), OnReceiverCheckpoint(Gt(FrameId::leader()), _))
+      .Times(0);
+  for (int i = 0; i <= 5; ++i) {
+    sender()->SetFrameBeingSent(frames[i]);
+    ASSERT_LE(size_t{3}, sender()->GetAllPacketIds().size());
+    sender()->SendRtpPackets({FramePacketId{0}});
+    AdvanceClockAndRunTasks(SimulatedFrame::kFrameDuration);
+  }
+  testing::Mock::VerifyAndClearExpectations(consumer());
+  testing::Mock::VerifyAndClearExpectations(sender());
+  EXPECT_FALSE(receiver()->AdvanceToNextFrame().has_value());
+
+  // Send all packets of Frame 6 (key frame) and Frame 7. Because Frames 0-5
+  // have known capture times and are late, the Receiver drops them, delivers
+  // Frame 6, and advances the checkpoint past Frame 7 with
+  // `kTargetPlayoutDelayChange` from Frame 5.
+  EXPECT_CALL(*consumer(), OnFramesReady(Gt(0))).Times(1);
+  EXPECT_CALL(*sender(), OnReceiverCheckpoint(FrameId::first() + 7,
+                                              kTargetPlayoutDelayChange))
+      .Times(1);
+  for (int i = 6; i <= 7; ++i) {
+    sender()->SetFrameBeingSent(frames[i]);
+    sender()->SendRtpPackets(sender()->GetAllPacketIds());
+  }
+  AdvanceClockAndRunTasks(kRoundTripNetworkDelay);
+  testing::Mock::VerifyAndClearExpectations(consumer());
+  testing::Mock::VerifyAndClearExpectations(sender());
+
+  ConsumeAndVerifyFrame(frames[6], kTargetPlayoutDelayChange);
+  testing::Mock::VerifyAndClearExpectations(consumer());
+  testing::Mock::VerifyAndClearExpectations(sender());
+
+  EXPECT_CALL(*consumer(), OnFramesReady(Gt(0))).Times(1);
+  AdvanceClockAndRunTasks(kOneWayNetworkDelay);
+  testing::Mock::VerifyAndClearExpectations(consumer());
+
+  EXPECT_CALL(*consumer(), OnFramesReady(_)).Times(0);
+  EXPECT_CALL(*sender(), OnReceiverCheckpoint(_, _)).Times(0);
+  ConsumeAndVerifyFrame(frames[7], kTargetPlayoutDelayChange);
   AdvanceClockAndRunTasks(kOneWayNetworkDelay);
   testing::Mock::VerifyAndClearExpectations(consumer());
   testing::Mock::VerifyAndClearExpectations(sender());
@@ -925,6 +961,235 @@ TEST_F(ReceiverTest, DropsLateFramesWithSkipping) {
   AdvanceClockAndRunTasks(kOneWayNetworkDelay);
   testing::Mock::VerifyAndClearExpectations(consumer());
   testing::Mock::VerifyAndClearExpectations(sender());
+}
+
+// Tests that when an earlier frame has zero packets received (e.g., completely
+// lost or canceled at the sender) and a later independent keyframe arrives, the
+// Receiver waits until the later frame's playout deadline before skipping the
+// missing frame, rather than deadlocking indefinitely.
+TEST_F(ReceiverTest, SkipsUnreceivedFrameAfterLaterFramePlayoutDeadline) {
+  const Clock::time_point start_time = FakeClock::now();
+  ExchangeInitialReportPackets(start_time);
+
+  const SimulatedFrame frame0(start_time, 0);
+  SimulatedFrame frame2(start_time, 2);
+  frame2.dependency = EncodedFrame::Dependency::kKeyFrame;
+  frame2.referenced_frame_id = frame2.frame_id;
+
+  // Receive and consume Frame 0.
+  ReceiveFrame(0, start_time, kTargetPlayoutDelay, kRoundTripNetworkDelay);
+  ConsumeAndVerifyFrame(frame0);
+
+  // Frame 1 has 0 packets received. Completely receive Frame 2 (independent
+  // keyframe). The Receiver must not skip Frame 1 prematurely before Frame 2's
+  // playout deadline.
+  EXPECT_CALL(*consumer(), OnFramesReady(_)).Times(0);
+  EXPECT_CALL(*sender(),
+              OnReceiverCheckpoint(frame0.frame_id, kTargetPlayoutDelay))
+      .Times(AtLeast(0));
+  EXPECT_CALL(*sender(), OnReceiverCheckpoint(Gt(frame0.frame_id), _)).Times(0);
+  sender()->SetFrameBeingSent(frame2);
+  sender()->SendRtpPackets(sender()->GetAllPacketIds());
+  AdvanceClockAndRunTasks(kRoundTripNetworkDelay);
+  EXPECT_FALSE(receiver()->AdvanceToNextFrame().has_value());
+
+  // Advance up to 1 ms before Frame 2's playout deadline. Still waiting for
+  // Frame 1 via NACK.
+  const Clock::time_point frame2_deadline =
+      frame2.reference_time + kOneWayNetworkDelay + kTargetPlayoutDelay -
+      Receiver::kDefaultPlayerProcessingTime;
+  ASSERT_GT(frame2_deadline, now());
+  AdvanceClockAndRunTasks(frame2_deadline - now() - milliseconds(1));
+  EXPECT_FALSE(receiver()->AdvanceToNextFrame().has_value());
+  testing::Mock::VerifyAndClearExpectations(consumer());
+  testing::Mock::VerifyAndClearExpectations(sender());
+
+  // Advance to Frame 2's playout deadline (plus one-way delay for the RTCP
+  // checkpoint to arrive at the Sender). The Receiver notifies the consumer,
+  // skips Frame 1, delivers Frame 2, and advances the checkpoint past Frame 2.
+  EXPECT_CALL(*consumer(), OnFramesReady(Gt(0))).Times(1);
+  EXPECT_CALL(*sender(),
+              OnReceiverCheckpoint(frame2.frame_id, kTargetPlayoutDelay))
+      .Times(1);
+  AdvanceClockAndRunTasks(milliseconds(1) + kOneWayNetworkDelay);
+  testing::Mock::VerifyAndClearExpectations(consumer());
+  testing::Mock::VerifyAndClearExpectations(sender());
+
+  ConsumeAndVerifyFrame(frame2);
+  EXPECT_FALSE(receiver()->AdvanceToNextFrame().has_value());
+}
+
+// Tests that when multiple consecutive earlier frames have zero packets
+// received and a later independent keyframe arrives, the Receiver waits until
+// the later frame's playout deadline before skipping all missing frames and
+// consuming the keyframe.
+TEST_F(ReceiverTest,
+       SkipsMultipleConsecutiveUnreceivedFramesAfterLaterFrameDeadline) {
+  const Clock::time_point start_time = FakeClock::now();
+  ExchangeInitialReportPackets(start_time);
+
+  const SimulatedFrame frame0(start_time, 0);
+  SimulatedFrame frame3(start_time, 3);
+  frame3.dependency = EncodedFrame::Dependency::kKeyFrame;
+  frame3.referenced_frame_id = frame3.frame_id;
+
+  // Receive and consume Frame 0.
+  ReceiveFrame(0, start_time, kTargetPlayoutDelay, kRoundTripNetworkDelay);
+  ConsumeAndVerifyFrame(frame0);
+
+  // Frames 1 and 2 have 0 packets received. Completely receive Frame 3
+  // (independent keyframe). The Receiver must not skip Frames 1 and 2
+  // prematurely before Frame 3's playout deadline.
+  EXPECT_CALL(*consumer(), OnFramesReady(_)).Times(0);
+  EXPECT_CALL(*sender(),
+              OnReceiverCheckpoint(frame0.frame_id, kTargetPlayoutDelay))
+      .Times(AtLeast(0));
+  EXPECT_CALL(*sender(), OnReceiverCheckpoint(Gt(frame0.frame_id), _)).Times(0);
+  sender()->SetFrameBeingSent(frame3);
+  sender()->SendRtpPackets(sender()->GetAllPacketIds());
+  AdvanceClockAndRunTasks(kRoundTripNetworkDelay);
+  EXPECT_FALSE(receiver()->AdvanceToNextFrame().has_value());
+
+  // Advance up to 1 ms before Frame 3's playout deadline. Still waiting for
+  // Frames 1 and 2 via NACK.
+  const Clock::time_point frame3_deadline =
+      frame3.reference_time + kOneWayNetworkDelay + kTargetPlayoutDelay -
+      Receiver::kDefaultPlayerProcessingTime;
+  ASSERT_GT(frame3_deadline, now());
+  AdvanceClockAndRunTasks(frame3_deadline - now() - milliseconds(1));
+  EXPECT_FALSE(receiver()->AdvanceToNextFrame().has_value());
+  testing::Mock::VerifyAndClearExpectations(consumer());
+  testing::Mock::VerifyAndClearExpectations(sender());
+
+  // Advance to Frame 3's playout deadline (plus one-way delay for the RTCP
+  // checkpoint to arrive at the Sender). The Receiver notifies the consumer,
+  // skips Frames 1 and 2, delivers Frame 3, and advances the checkpoint past
+  // Frame 3.
+  EXPECT_CALL(*consumer(), OnFramesReady(Gt(0))).Times(1);
+  EXPECT_CALL(*sender(),
+              OnReceiverCheckpoint(FrameId::first() + 3, kTargetPlayoutDelay))
+      .Times(1);
+  AdvanceClockAndRunTasks(milliseconds(1) + kOneWayNetworkDelay);
+  testing::Mock::VerifyAndClearExpectations(consumer());
+  testing::Mock::VerifyAndClearExpectations(sender());
+
+  ConsumeAndVerifyFrame(frame3);
+  EXPECT_FALSE(receiver()->AdvanceToNextFrame().has_value());
+}
+
+// Tests that when Frame 1 has zero packets received, Frame 2 is a dependent
+// frame with packet 0 received, and Frame 3 is a complete keyframe, the
+// Receiver waits until Frame 2's playout deadline and then skips both Frame 1
+// and Frame 2 to deliver Frame 3 (before Frame 3's playout deadline).
+TEST_F(ReceiverTest, SkipsUnreceivedFrameUsingDependentLaterFrameDeadline) {
+  const Clock::time_point start_time = FakeClock::now();
+  ExchangeInitialReportPackets(start_time);
+
+  const SimulatedFrame frame0(start_time, 0);
+  const SimulatedFrame frame2(start_time, 2);
+  ASSERT_EQ(frame2.dependency, EncodedFrame::Dependency::kDependent);
+  SimulatedFrame frame3(start_time, 3);
+  frame3.dependency = EncodedFrame::Dependency::kKeyFrame;
+  frame3.referenced_frame_id = frame3.frame_id;
+
+  // Receive and consume Frame 0.
+  ReceiveFrame(0, start_time, kTargetPlayoutDelay, kRoundTripNetworkDelay);
+  ConsumeAndVerifyFrame(frame0);
+
+  // Frame 1 has 0 packets received. Receive packet 0 of dependent Frame 2 and
+  // all packets of keyframe Frame 3. The Receiver must not skip prematurely
+  // before Frame 2's playout deadline.
+  EXPECT_CALL(*consumer(), OnFramesReady(_)).Times(0);
+  EXPECT_CALL(*sender(),
+              OnReceiverCheckpoint(frame0.frame_id, kTargetPlayoutDelay))
+      .Times(AtLeast(0));
+  EXPECT_CALL(*sender(), OnReceiverCheckpoint(Gt(frame0.frame_id), _)).Times(0);
+  sender()->SetFrameBeingSent(frame2);
+  sender()->SendRtpPackets({FramePacketId{0}});
+  sender()->SetFrameBeingSent(frame3);
+  sender()->SendRtpPackets(sender()->GetAllPacketIds());
+  AdvanceClockAndRunTasks(kRoundTripNetworkDelay);
+  EXPECT_FALSE(receiver()->AdvanceToNextFrame().has_value());
+
+  // Advance up to 1 ms before Frame 2's playout deadline. Still waiting for
+  // Frame 1 via NACK.
+  const Clock::time_point frame2_deadline =
+      frame2.reference_time + kOneWayNetworkDelay + kTargetPlayoutDelay -
+      Receiver::kDefaultPlayerProcessingTime;
+  const Clock::time_point frame3_deadline =
+      frame3.reference_time + kOneWayNetworkDelay + kTargetPlayoutDelay -
+      Receiver::kDefaultPlayerProcessingTime;
+  ASSERT_GT(frame2_deadline, now());
+  ASSERT_LT(frame2_deadline, frame3_deadline);
+  AdvanceClockAndRunTasks(frame2_deadline - now() - milliseconds(1));
+  EXPECT_FALSE(receiver()->AdvanceToNextFrame().has_value());
+  testing::Mock::VerifyAndClearExpectations(consumer());
+  testing::Mock::VerifyAndClearExpectations(sender());
+
+  // Advance to Frame 2's playout deadline (still before Frame 3's deadline),
+  // then advance one-way delay for the RTCP checkpoint to arrive at the Sender.
+  // The Receiver notifies the consumer, skips both Frame 1 and Frame 2,
+  // delivers Frame 3, and advances the checkpoint to Frame 3.
+  EXPECT_CALL(*consumer(), OnFramesReady(Gt(0))).Times(1);
+  EXPECT_CALL(*sender(),
+              OnReceiverCheckpoint(frame3.frame_id, kTargetPlayoutDelay))
+      .Times(1);
+  AdvanceClockAndRunTasks(milliseconds(1));
+  ASSERT_LT(now(), frame3_deadline);
+  AdvanceClockAndRunTasks(kOneWayNetworkDelay);
+  testing::Mock::VerifyAndClearExpectations(consumer());
+  testing::Mock::VerifyAndClearExpectations(sender());
+
+  ConsumeAndVerifyFrame(frame3);
+  EXPECT_FALSE(receiver()->AdvanceToNextFrame().has_value());
+}
+
+// Tests that if a completely unreceived earlier frame arrives before a later
+// independent keyframe's playout deadline, the Receiver delivers the earlier
+// frame in order without dropping it.
+TEST_F(ReceiverTest,
+       DeliversDelayedFrameInOrderBeforeLaterFramePlayoutDeadline) {
+  const Clock::time_point start_time = FakeClock::now();
+  ExchangeInitialReportPackets(start_time);
+
+  const SimulatedFrame frame0(start_time, 0);
+  const SimulatedFrame frame1(start_time, 1);
+  SimulatedFrame frame2(start_time, 2);
+  frame2.dependency = EncodedFrame::Dependency::kKeyFrame;
+  frame2.referenced_frame_id = frame2.frame_id;
+
+  // Receive and consume Frame 0.
+  ReceiveFrame(0, start_time, kTargetPlayoutDelay, kRoundTripNetworkDelay);
+  ConsumeAndVerifyFrame(frame0);
+
+  // Frame 1 is initially missing; Frame 2 arrives completely.
+  EXPECT_CALL(*consumer(), OnFramesReady(_)).Times(0);
+  sender()->SetFrameBeingSent(frame2);
+  sender()->SendRtpPackets(sender()->GetAllPacketIds());
+  AdvanceClockAndRunTasks(kRoundTripNetworkDelay);
+  EXPECT_FALSE(receiver()->AdvanceToNextFrame().has_value());
+  testing::Mock::VerifyAndClearExpectations(consumer());
+
+  // Before Frame 2's playout deadline, Frame 1 arrives. Both Frame 1 and
+  // Frame 2 should be delivered in order without dropping Frame 1.
+  const Clock::time_point frame2_deadline =
+      frame2.reference_time + kOneWayNetworkDelay + kTargetPlayoutDelay -
+      Receiver::kDefaultPlayerProcessingTime;
+  ASSERT_LT(now() + kRoundTripNetworkDelay, frame2_deadline);
+
+  EXPECT_CALL(*consumer(), OnFramesReady(Gt(0))).Times(AtLeast(1));
+  EXPECT_CALL(*sender(),
+              OnReceiverCheckpoint(frame2.frame_id, kTargetPlayoutDelay))
+      .Times(1);
+  sender()->SetFrameBeingSent(frame1);
+  sender()->SendRtpPackets(sender()->GetAllPacketIds());
+  AdvanceClockAndRunTasks(kRoundTripNetworkDelay);
+  testing::Mock::VerifyAndClearExpectations(consumer());
+  testing::Mock::VerifyAndClearExpectations(sender());
+
+  ConsumeAndVerifyFrame(frame1);
+  ConsumeAndVerifyFrame(frame2);
+  EXPECT_FALSE(receiver()->AdvanceToNextFrame().has_value());
 }
 
 // Tests that the Receiver schedules and reschedules periodic NACK feedback at

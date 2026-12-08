@@ -181,6 +181,8 @@ std::optional<size_t> ReceiverImpl::AdvanceToNextFrame() {
   // Scan the queue for the next frame that should be consumed. Typically, this
   // is the very next frame; but if it is incomplete and already late for
   // playout, consider skipping-ahead.
+  FrameId next_known_frame = FrameId::leader();
+  std::optional<Clock::time_point> next_known_process_time;
   for (FrameId f = immediate_next_frame; f <= latest_frame_expected_; ++f) {
     PendingFrame& entry = GetQueueEntry(f);
     if (auto payload_size =
@@ -188,22 +190,45 @@ std::optional<size_t> ReceiverImpl::AdvanceToNextFrame() {
       return payload_size;
     }
 
-    // Do not consider skipping past this frame if its estimated capture time is
-    // unknown. The implication here is that, if `estimated_capture_time` is
-    // set, the Receiver also knows whether any target playout delay changes
-    // were communicated from the Sender in the frame's first RTP packet.
-    if (!entry.estimated_capture_time) {
-      break;
+    // Compute the playout deadline for this incomplete frame.
+    std::optional<Clock::time_point> process_time;
+    if (entry.estimated_capture_time) {
+      process_time = *entry.estimated_capture_time +
+                     ResolveTargetPlayoutDelay(f) - player_processing_time_;
+    } else {
+      // No packet 0 has been received for `f`, so its capture time is unknown.
+      // Cap waiting at the earliest subsequent frame `g`'s playout deadline
+      // (even if `g` reduced the target playout delay) so `g` itself is not
+      // delayed past playout and a permanently lost or sender-canceled frame
+      // cannot deadlock the receiver indefinitely. Cache the look-ahead result
+      // so consecutive empty slots stay O(N).
+      if (next_known_frame <= f) {
+        next_known_process_time = std::nullopt;
+        for (FrameId g = f + 1; g <= latest_frame_expected_; ++g) {
+          const PendingFrame& later_entry = GetQueueEntry(g);
+          if (later_entry.estimated_capture_time) {
+            next_known_frame = g;
+            next_known_process_time = *later_entry.estimated_capture_time +
+                                      ResolveTargetPlayoutDelay(g) -
+                                      player_processing_time_;
+            break;
+          }
+        }
+        if (!next_known_process_time) {
+          next_known_frame = latest_frame_expected_ + 1;
+        }
+      }
+      if (!next_known_process_time) {
+        break;
+      }
+      process_time = *next_known_process_time;
     }
 
     // If this incomplete frame is not yet late for playout, simply wait for the
     // rest of its packets to come in. However, do schedule a check to
     // re-examine things at the time it should be processed.
-    const auto process_time = *entry.estimated_capture_time +
-                              ResolveTargetPlayoutDelay(f) -
-                              player_processing_time_;
-    if (process_time > now_()) {
-      ScheduleFrameReadyCheck(process_time);
+    if (*process_time > now_()) {
+      ScheduleFrameReadyCheck(*process_time);
       break;
     }
     // The frame is incomplete and its playout deadline has passed. If
@@ -598,19 +623,10 @@ milliseconds ReceiverImpl::ResolveTargetPlayoutDelay(FrameId frame_id) const {
           : FrameId::first();
   OSP_CHECK_GE(frame_id, first_possible);
 
-#if OSP_DCHECK_IS_ON()
-  // Extra precaution: Ensure all possible playout delay changes are known. In
-  // other words, every unconsumed frame in the queue, up to (and including)
-  // `frame_id`, must have an assigned estimated_capture_time.
-  if (!config_.allow_skip_to_keyframe) {
-    for (FrameId f = last_frame_consumed_ + 1; f <= frame_id; ++f) {
-      OSP_CHECK(GetQueueEntry(f).estimated_capture_time)
-          << " don't know whether there was a playout delay change for frame "
-          << f;
-    }
-  }
-#endif
-
+  // Note: Unreceived prior frames can be skipped once a later frame's playout
+  // deadline passes (or when `allow_skip_to_keyframe` is enabled), so not every
+  // frame `<= frame_id` is guaranteed to have `estimated_capture_time` set.
+  // `playout_delay_changes_` resolves to the latest known delay `<= frame_id`.
   const auto it = std::find_if(
       playout_delay_changes_.crbegin(), playout_delay_changes_.crend(),
       [&](const auto& entry) { return entry.first <= frame_id; });
@@ -645,12 +661,11 @@ void ReceiverImpl::DropAllFramesBefore(FrameId first_kept_frame) {
   OSP_CHECK_LE(first_kept_frame, latest_frame_expected_);
 
   // Reset each of the frames being dropped, pretending that they were consumed.
+  // Note: Skipped frames may lack `estimated_capture_time` if no packet 0 was
+  // received before a later frame's playout deadline passed (or when
+  // `allow_skip_to_keyframe` is enabled).
   for (FrameId f = first_to_drop; f < first_kept_frame; ++f) {
-    PendingFrame& entry = GetQueueEntry(f);
-    if (!config_.allow_skip_to_keyframe) {
-      OSP_CHECK(entry.estimated_capture_time);
-    }
-    entry.collector.Reset();
+    GetQueueEntry(f).collector.Reset();
   }
   last_frame_consumed_ = first_kept_frame - 1;
 
