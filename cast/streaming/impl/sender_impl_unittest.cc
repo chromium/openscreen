@@ -1942,5 +1942,58 @@ TEST_F(SenderTest, ReleasesSlotBuffersOnCancel) {
   EXPECT_EQ(0u, sender()->GetAllocatedSlotBufferBytesForTesting());
 }
 
+// Tests that cancelling an unACKed frame via CancelInFlightData() advances
+// `latest_expected_frame_id_` so a subsequent kickstart timer or immediate send
+// does not crash or attempt to kickstart the canceled frame, and that a
+// subsequent frame can still be enqueued, sent, and kickstarted normally.
+TEST_F(SenderTest, CancelInFlightDataDoesNotCrashOnKickstart) {
+  // Enqueue a frame and let its RTP packet be sent, without any ACK, NACK, or
+  // checkpoint from the Receiver. Stop before the kickstart interval elapses so
+  // the packet router still has a pending kickstart burst scheduled.
+  EncodedFrameWithBuffer frame1;
+  PopulateFrameWithDefaults(FrameId::first(), FakeClock::now() - kCaptureDelay,
+                            0, 48 /* bytes */, &frame1);
+  EXPECT_CALL(*receiver(), OnFrameComplete(frame1.frame_id)).Times(1);
+  ASSERT_EQ(Sender::OK, sender()->EnqueueFrame(frame1));
+  SimulateExecution(kFrameDuration);
+  Mock::VerifyAndClearExpectations(receiver());
+
+  sender()->CancelInFlightData();
+  EXPECT_EQ(0u, sender()->GetInFlightFrameCount());
+
+  auto* router_sender = static_cast<SenderPacketRouter::Sender*>(sender());
+  EXPECT_EQ(SenderPacketRouter::kNever, router_sender->GetRtpResumeTime());
+  std::vector<uint8_t> buffer(kMaxRtpPacketSizeForIpv4UdpOnEthernet);
+  EXPECT_TRUE(router_sender
+                  ->GetRtpPacketForImmediateSend(
+                      FakeClock::now() + kTargetPlayoutDelay,
+                      ByteBuffer(buffer.data(), buffer.size()))
+                  .empty());
+
+  // Advancing past the kickstart interval triggers any previously scheduled
+  // SenderPacketRouter burst; it must not crash or send a kickstart packet.
+  EXPECT_CALL(*receiver(), OnRtpPacket(_)).Times(0);
+  SimulateExecution(kTargetPlayoutDelay);
+  Mock::VerifyAndClearExpectations(receiver());
+
+  // Enqueuing a new frame afterwards should send and kickstart normally if
+  // unACKed.
+  EncodedFrameWithBuffer frame2;
+  PopulateFrameWithDefaults(sender()->GetNextFrameId(),
+                            FakeClock::now() - kCaptureDelay, 1, 48 /* bytes */,
+                            &frame2);
+  int frame2_rtp_packet_count = 0;
+  EXPECT_CALL(*receiver(), OnFrameComplete(frame2.frame_id)).Times(1);
+  EXPECT_CALL(*receiver(), OnRtpPacket(_))
+      .WillRepeatedly([&](const RtpPacketParser::ParseResult& parsed_packet) {
+        EXPECT_EQ(frame2.frame_id, parsed_packet.frame_id);
+        ++frame2_rtp_packet_count;
+      });
+  ASSERT_EQ(Sender::OK, sender()->EnqueueFrame(frame2));
+  SimulateExecution(kTargetPlayoutDelay);
+  Mock::VerifyAndClearExpectations(receiver());
+  EXPECT_GT(frame2_rtp_packet_count, 1);
+}
+
 }  // namespace
 }  // namespace openscreen::cast

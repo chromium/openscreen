@@ -341,6 +341,11 @@ void SenderImpl::CancelInFlightData() {
     ++checkpoint_frame_id_;
     CancelPendingFrame(checkpoint_frame_id_, /*was_acked*/ false);
   }
+  // Advance `latest_expected_frame_id_` to match `checkpoint_frame_id_` so
+  // `ChooseKickstartPacket()` does not attempt to kickstart a canceled frame
+  // before a new frame is enqueued.
+  latest_expected_frame_id_ =
+      std::max(latest_expected_frame_id_, checkpoint_frame_id_);
   DispatchCancellations();
 }
 
