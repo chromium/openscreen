@@ -11,4 +11,11 @@ UdpSocket::~UdpSocket() = default;
 
 UdpSocket::Client::~Client() = default;
 
+void UdpSocket::SendMessages(std::span<const ByteView> messages,
+                             const IPEndpoint& dest) {
+  for (const ByteView& data : messages) {
+    SendMessage(data, dest);
+  }
+}
+
 }  // namespace openscreen

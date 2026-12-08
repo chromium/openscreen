@@ -9,6 +9,7 @@
 
 #include <functional>
 #include <memory>
+#include <span>
 #include <vector>
 
 #include "cast/streaming/impl/statistics_collector.h"
@@ -20,6 +21,11 @@
 #include "util/raw_ref.h"
 
 namespace openscreen::cast {
+
+struct PacketWithMetadata {
+  ByteView content;
+  PacketMetadata metadata;
+};
 
 // Provides the common environment for operating system resources shared by
 // multiple components.
@@ -140,6 +146,13 @@ class Environment : public UdpSocket::Client {
   // Note: This method is virtual to allow unit tests to intercept packets
   // before they actually head-out through the socket.
   virtual void SendPacket(ByteView packet, PacketMetadata metadata);
+
+  // Sends a batch of packets to the remote endpoint, best-effort.
+  // set_remote_endpoint() must be called beforehand with a valid IPEndpoint.
+  //
+  // Note: Subclasses overriding SendPacket() must also override SendPackets()
+  // to intercept batched sends.
+  virtual void SendPackets(std::span<const PacketWithMetadata> packets);
 
  private:
   // UdpSocket::Client implementation.

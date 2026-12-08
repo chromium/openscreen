@@ -8,6 +8,7 @@
 #include <chrono>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -117,6 +118,7 @@ class FakeEnvironment : public Environment {
     return IPEndpoint{IPAddress::kV4LoopbackAddress(), 12345};
   }
   void SendPacket(ByteView packet, PacketMetadata metadata) override {}
+  void SendPackets(std::span<const PacketWithMetadata> packets) override {}
   void SetReceiveBufferSize(size_t size) override {}
   void SetSendBufferSize(size_t size) override {}
 };

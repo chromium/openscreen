@@ -86,11 +86,18 @@ openscreen_source_set("api") {
 
 declare_args() {
   use_perfetto = !build_with_chromium
+  enable_udp_gso = is_linux || is_chromeos || is_android
 }
 
 config("standalone_config") {
+  defines = []
   if (use_perfetto) {
-    defines = [ "USE_PERFETTO" ]
+    defines += [ "USE_PERFETTO" ]
+  }
+  if (enable_udp_gso) {
+    defines += [ "ENABLE_UDP_GSO=1" ]
+  } else {
+    defines += [ "ENABLE_UDP_GSO=0" ]
   }
 }
 
@@ -274,6 +281,7 @@ openscreen_source_set("unittests") {
     "api/runtime_options_unittest.cc",
     "api/time_unittest.cc",
     "api/trace_logging_platform_unittest.cc",
+    "api/udp_socket_unittest.cc",
     "base/error_unittest.cc",
     "base/ip_address_unittest.cc",
     "base/location_unittest.cc",

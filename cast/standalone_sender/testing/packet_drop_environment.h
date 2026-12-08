@@ -5,6 +5,8 @@
 #ifndef CAST_STANDALONE_SENDER_TESTING_PACKET_DROP_ENVIRONMENT_H_
 #define CAST_STANDALONE_SENDER_TESTING_PACKET_DROP_ENVIRONMENT_H_
 
+#include <span>
+
 #include "cast/standalone_sender/testing/video_packet_dropper.h"
 #include "cast/streaming/public/environment.h"
 
@@ -21,6 +23,7 @@ class PacketDropEnvironment final : public Environment {
   ~PacketDropEnvironment() final;
 
   void SendPacket(ByteView packet, PacketMetadata metadata) final;
+  void SendPackets(std::span<const PacketWithMetadata> packets) final;
 
  private:
   VideoPacketDropper dropper_;

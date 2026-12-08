@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -24,6 +25,9 @@
 #include <vector>
 
 #include "build/build_config.h"
+#if ENABLE_UDP_GSO
+#include <netinet/udp.h>
+#endif  // ENABLE_UDP_GSO
 #include "platform/api/network_interface.h"
 #include "platform/api/task_runner.h"
 #include "platform/base/error.h"
@@ -361,13 +365,35 @@ namespace {
 
 // Examine `posix_errno` to determine whether the specific cause of a failure
 // was transient or hard, and return the appropriate error response.
-Error ChooseError(decltype(errno) posix_errno, Error::Code hard_error_code) {
-  if (posix_errno == EAGAIN || posix_errno == EWOULDBLOCK ||
-      posix_errno == ENOBUFS) {
-    return Error(Error::Code::kAgain, strerror(errno));
-  }
-  return Error(hard_error_code, strerror(errno));
+Error ChooseError(int posix_errno, Error::Code hard_error_code) {
+  const bool is_transient = posix_errno == EAGAIN ||
+                            posix_errno == EWOULDBLOCK ||
+                            posix_errno == ENOBUFS;
+  return Error(is_transient ? Error::Code::kAgain : hard_error_code,
+               strerror(posix_errno));
 }
+
+struct iovec ToIovec(ByteView data) {
+  return {const_cast<uint8_t*>(data.data()), data.size()};
+}
+
+ssize_t SendMsgNoIntr(int fd, const struct msghdr* msg, int flags) {
+  ssize_t result;
+  do {
+    result = sendmsg(fd, msg, flags);
+  } while (result == -1 && errno == EINTR);
+  return result;
+}
+
+#if ENABLE_UDP_GSO
+int SendMMsgNoIntr(int fd, struct mmsghdr* msgs, unsigned int vlen, int flags) {
+  int result;
+  do {
+    result = sendmmsg(fd, msgs, vlen, flags);
+  } while (result == -1 && errno == EINTR);
+  return result;
+}
+#endif  // ENABLE_UDP_GSO
 
 IPAddress GetIPAddressFromPktInfo(const in_pktinfo& pktinfo) {
   static_assert(IPAddress::kV4Size == sizeof(pktinfo.ipi_addr),
@@ -527,6 +553,29 @@ void UdpSocketPosix::ReceiveMessage() {
   });
 }
 
+bool UdpSocketPosix::SendSingleMessage(ByteView data,
+                                       const SocketAddressPosix& dest_address) {
+  struct iovec iov = ToIovec(data);
+  struct msghdr msg = {};
+  msg.msg_name = const_cast<struct sockaddr*>(dest_address.address());
+  msg.msg_namelen = dest_address.size();
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+
+  const ssize_t num_bytes_sent = SendMsgNoIntr(handle_.fd, &msg, 0);
+  if (num_bytes_sent == -1) {
+    if (client_) {
+      client_->OnSendError(this,
+                           ChooseError(errno, Error::Code::kSocketSendFailure));
+    }
+    return false;
+  }
+
+  // Sanity-check: UDP datagram sendmsg() is all or nothing.
+  OSP_CHECK_EQ(static_cast<size_t>(num_bytes_sent), data.size());
+  return true;
+}
+
 void UdpSocketPosix::SendMessage(ByteView data, const IPEndpoint& dest) {
   OSP_CHECK(task_runner_->IsRunningOnTaskRunner());
   if (is_closed()) {
@@ -536,55 +585,247 @@ void UdpSocketPosix::SendMessage(ByteView data, const IPEndpoint& dest) {
     return;
   }
 
-  struct iovec iov = {
-      reinterpret_cast<void*>(const_cast<uint8_t*>(data.data())), data.size()};
-  struct msghdr msg{};
-  msg.msg_iov = &iov;
-  msg.msg_iovlen = 1;
-  msg.msg_control = nullptr;
-  msg.msg_controllen = 0;
-  msg.msg_flags = 0;
+  const SocketAddressPosix dest_address(dest);
+  SendSingleMessage(data, dest_address);
+}
 
-  ssize_t num_bytes_sent = -2;
-  switch (dest.address.version()) {
-    case UdpSocket::Version::kV4: {
-      struct sockaddr_in sa{};
-      sa.sin_family = AF_INET;
-      sa.sin_port = htons(dest.port);
-      dest.address.CopyTo(std::span<uint8_t>(
-          reinterpret_cast<uint8_t*>(&sa.sin_addr.s_addr), 4));
-      msg.msg_name = &sa;
-      msg.msg_namelen = sizeof(sa);
-      num_bytes_sent = sendmsg(handle_.fd, &msg, 0);
+#if ENABLE_UDP_GSO
+namespace {
+
+#ifndef SOL_UDP
+#define SOL_UDP 17
+#endif  // !defined(SOL_UDP)
+#ifndef UDP_SEGMENT
+#define UDP_SEGMENT 103
+#endif  // !defined(UDP_SEGMENT)
+
+// Linux caps UDP GSO at kernel-internal UDP_MAX_SEGMENTS (64, not exported to
+// userspace headers). 60000 bytes leaves headroom under the 64 KiB IP/UDP
+// datagram ceiling.
+constexpr size_t kMaxGsoSegments = 64;
+constexpr size_t kMaxGsoBytes = 60000;
+
+struct GsoRun {
+  size_t count = 0;
+  size_t total_bytes = 0;
+};
+
+GsoRun ComputeGsoRun(std::span<const ByteView> messages) {
+  const size_t seg_size = messages[0].size();
+  if (seg_size == 0 || seg_size >= kMaxGsoBytes) {
+    return {};
+  }
+
+  size_t run_len = 1;
+  size_t total_bytes = seg_size;
+  while (run_len < messages.size() && run_len < kMaxGsoSegments) {
+    const size_t next_size = messages[run_len].size();
+    if (next_size == 0 || next_size > kMaxGsoBytes - total_bytes) {
       break;
     }
-
-    case UdpSocket::Version::kV6: {
-      struct sockaddr_in6 sa{};
-      sa.sin6_family = AF_INET6;
-      sa.sin6_port = htons(dest.port);
-      dest.address.CopyTo(std::span<uint8_t>(
-          reinterpret_cast<uint8_t*>(&sa.sin6_addr.s6_addr), 16));
-      if (dest.address.IsLinkLocal() && dest.address.GetScopeId() != 0) {
-        sa.sin6_scope_id = dest.address.GetScopeId();
-      }
-      msg.msg_name = &sa;
-      msg.msg_namelen = sizeof(sa);
-      num_bytes_sent = sendmsg(handle_.fd, &msg, 0);
+    if (next_size == seg_size) {
+      ++run_len;
+      total_bytes += next_size;
+    } else if (next_size < seg_size) {
+      // A shorter trailing segment must terminate the GSO run.
+      ++run_len;
+      total_bytes += next_size;
+      break;
+    } else {
       break;
     }
   }
+  return {run_len, total_bytes};
+}
 
-  if (num_bytes_sent == -1) {
+}  // namespace
+
+UdpSocketPosix::GsoResult UdpSocketPosix::TrySendMessagesGso(
+    std::span<const ByteView> messages,
+    size_t total_bytes,
+    const SocketAddressPosix& dest_address) {
+  OSP_CHECK_GE(messages.size(), 2u);
+  OSP_CHECK_LE(messages.size(), kMaxGsoSegments);
+  const size_t segment_size = messages[0].size();
+  OSP_CHECK_LE(segment_size, std::numeric_limits<uint16_t>::max());
+
+  std::array<struct iovec, kMaxGsoSegments> iovs;
+  for (size_t i = 0; i < messages.size(); ++i) {
+    iovs[i] = ToIovec(messages[i]);
+  }
+
+  alignas(struct cmsghdr) std::array<uint8_t, CMSG_SPACE(sizeof(uint16_t))>
+      cmsg_buf{};
+  struct msghdr msg = {};
+  msg.msg_name = const_cast<struct sockaddr*>(dest_address.address());
+  msg.msg_namelen = dest_address.size();
+  msg.msg_iov = iovs.data();
+  msg.msg_iovlen = messages.size();
+  msg.msg_control = cmsg_buf.data();
+  msg.msg_controllen = cmsg_buf.size();
+
+  struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+  OSP_CHECK(cmsg);
+  cmsg->cmsg_level = SOL_UDP;
+  cmsg->cmsg_type = UDP_SEGMENT;
+  cmsg->cmsg_len = CMSG_LEN(sizeof(uint16_t));
+  const uint16_t gso_size = static_cast<uint16_t>(segment_size);
+  std::memcpy(CMSG_DATA(cmsg), &gso_size, sizeof(gso_size));
+
+  const ssize_t num_bytes_sent = SendMsgNoIntr(handle_.fd, &msg, 0);
+  if (num_bytes_sent >= 0) {
+    OSP_CHECK_EQ(static_cast<size_t>(num_bytes_sent), total_bytes);
+    return GsoResult::kSent;
+  }
+
+  const int err = errno;
+  if (err == EINVAL || err == EIO || err == ENOPROTOOPT || err == EOPNOTSUPP ||
+      err == EMSGSIZE) {
+    OSP_LOG_INFO << "Disabling UDP GSO after sendmsg() failed: "
+                 << strerror(err);
+    gso_supported_ = false;
+    return GsoResult::kFallbackToMmsg;
+  }
+  if (err == EAGAIN || err == EWOULDBLOCK || err == ENOBUFS) {
+    // Under partial SO_SNDBUF pressure, fall back to sendmmsg() for this burst
+    // so packets that fit are still drained, without permanently disabling GSO.
+    return GsoResult::kFallbackToMmsg;
+  }
+
+  if (client_) {
+    client_->OnSendError(this,
+                         ChooseError(err, Error::Code::kSocketSendFailure));
+  }
+  return GsoResult::kError;
+}
+
+bool UdpSocketPosix::SendMessagesMmsg(std::span<const ByteView> messages,
+                                      const SocketAddressPosix& dest_address) {
+  if (messages.size() == 1) {
+    return SendSingleMessage(messages[0], dest_address);
+  }
+
+  // Stack-budget cap per sendmmsg() call (~5 KiB for mmsghdr + iovec arrays);
+  // well above typical Cast burst sizes.
+  constexpr size_t kMaxBatchSize = 64;
+  std::array<struct iovec, kMaxBatchSize> iovs;
+  std::array<struct mmsghdr, kMaxBatchSize> msgs;
+
+  size_t offset = 0;
+  while (offset < messages.size()) {
+    const size_t count = std::min(kMaxBatchSize, messages.size() - offset);
+    for (size_t i = 0; i < count; ++i) {
+      iovs[i] = ToIovec(messages[offset + i]);
+
+      msgs[i] = {};
+      msgs[i].msg_hdr.msg_name =
+          const_cast<struct sockaddr*>(dest_address.address());
+      msgs[i].msg_hdr.msg_namelen = dest_address.size();
+      msgs[i].msg_hdr.msg_iov = &iovs[i];
+      msgs[i].msg_hdr.msg_iovlen = 1;
+    }
+
+    const int num_sent = SendMMsgNoIntr(handle_.fd, msgs.data(),
+                                        static_cast<unsigned int>(count), 0);
+    if (num_sent == -1) {
+      if (client_) {
+        client_->OnSendError(
+            this, ChooseError(errno, Error::Code::kSocketSendFailure));
+      }
+      return false;
+    }
+
+    for (int i = 0; i < num_sent; ++i) {
+      OSP_CHECK_EQ(static_cast<size_t>(msgs[i].msg_len),
+                   messages[offset + i].size());
+    }
+
+    if (static_cast<size_t>(num_sent) < count) {
+      // Probe the first unsent message once to surface the exact errno
+      // (EAGAIN/ENOBUFS -> kAgain, or hard errors like EMSGSIZE/ENETUNREACH)
+      // via ChooseError without spinning on the rest of the batch.
+      const ssize_t probe_sent =
+          SendMsgNoIntr(handle_.fd, &msgs[num_sent].msg_hdr, 0);
+      if (probe_sent == -1) {
+        if (client_) {
+          client_->OnSendError(
+              this, ChooseError(errno, Error::Code::kSocketSendFailure));
+        }
+        return false;
+      }
+      OSP_CHECK_EQ(static_cast<size_t>(probe_sent),
+                   messages[offset + static_cast<size_t>(num_sent)].size());
+      offset += static_cast<size_t>(num_sent) + 1;
+      continue;
+    }
+
+    offset += static_cast<size_t>(num_sent);
+  }
+  return true;
+}
+
+void UdpSocketPosix::SendMessagesGso(std::span<const ByteView> messages,
+                                     const SocketAddressPosix& dest_address) {
+  size_t offset = 0;
+  while (offset < messages.size()) {
+    const GsoRun run = ComputeGsoRun(messages.subspan(offset));
+    if (run.count >= 2) {
+      switch (TrySendMessagesGso(messages.subspan(offset, run.count),
+                                 run.total_bytes, dest_address)) {
+        case GsoResult::kSent:
+          offset += run.count;
+          break;
+        case GsoResult::kFallbackToMmsg:
+          SendMessagesMmsg(messages.subspan(offset), dest_address);
+          return;
+        case GsoResult::kError:
+          return;
+      }
+    } else {
+      size_t non_gso_end = offset + 1;
+      while (non_gso_end < messages.size() &&
+             ComputeGsoRun(messages.subspan(non_gso_end)).count < 2) {
+        ++non_gso_end;
+      }
+      if (!SendMessagesMmsg(messages.subspan(offset, non_gso_end - offset),
+                            dest_address)) {
+        return;
+      }
+      offset = non_gso_end;
+    }
+  }
+}
+#endif  // ENABLE_UDP_GSO
+
+void UdpSocketPosix::SendMessages(std::span<const ByteView> messages,
+                                  const IPEndpoint& dest) {
+  OSP_CHECK(task_runner_->IsRunningOnTaskRunner());
+  if (messages.empty()) {
+    return;
+  }
+  if (is_closed()) {
     if (client_) {
-      client_->OnSendError(this,
-                           ChooseError(errno, Error::Code::kSocketSendFailure));
+      client_->OnSendError(this, Error::Code::kSocketClosedFailure);
     }
     return;
   }
+  if (messages.size() == 1) {
+    SendMessage(messages[0], dest);
+    return;
+  }
 
-  // Sanity-check: UDP datagram sendmsg() is all or nothing.
-  OSP_CHECK_EQ(static_cast<size_t>(num_bytes_sent), data.size());
+#if ENABLE_UDP_GSO
+  // Note: Consider introducing a MessageQueue or similar helper object in the
+  // future to encapsulate pending message state across the batched send paths.
+  const SocketAddressPosix dest_address(dest);
+  if (!gso_supported_) {
+    SendMessagesMmsg(messages, dest_address);
+    return;
+  }
+  SendMessagesGso(messages, dest_address);
+#else
+  UdpSocket::SendMessages(messages, dest);
+#endif  // ENABLE_UDP_GSO
 }
 
 void UdpSocketPosix::SetDscp(UdpSocket::DscpMode mode) {

@@ -5,11 +5,11 @@
 #ifndef CAST_STREAMING_SENDER_PACKET_ROUTER_H_
 #define CAST_STREAMING_SENDER_PACKET_ROUTER_H_
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include <chrono>
 #include <functional>
-#include <memory>
 #include <vector>
 
 #include "cast/streaming/impl/bandwidth_estimator.h"
@@ -93,12 +93,12 @@ class SenderPacketRouter : public BandwidthEstimator,
   // Constructs an instance with specific burst parameters. The maximum bitrate
   // will be computed based on these (and Environment::GetMaxPacketSize()).
   SenderPacketRouter(Environment& environment,
-                     int max_packets_per_burst,
+                     size_t max_packets_per_burst,
                      std::chrono::milliseconds burst_interval);
 
   ~SenderPacketRouter();
 
-  int max_packet_size() const { return packet_buffer_size_; }
+  int max_packet_size() const { return static_cast<int>(max_packet_size_); }
   int max_burst_bitrate() const { return max_burst_bitrate_; }
 
   // Called from a Sender constructor/destructor to register/deregister a Sender
@@ -180,37 +180,45 @@ class SenderPacketRouter : public BandwidthEstimator,
 
   // The number of packets, and their total size in bytes, sent during a burst.
   struct SendCounts {
-    int num_packets = 0;
+    size_t num_packets = 0;
     int num_bytes = 0;
   };
 
-  // Send an RTCP packet from each Sender that has one ready, and return the
-  // number of packets and bytes sent.
-  SendCounts SendJustTheRtcpPackets(Clock::time_point send_time);
+  // Returns the next ByteBuffer slice from `packet_buffer_` for staging an
+  // outgoing packet.
+  ByteBuffer NextPacketBuffer();
 
-  // Send zero or more RTP packets from each Sender, up to a maximum of
-  // `num_packets_to_send`, and return the number of packets and bytes sent.
-  SendCounts SendJustTheRtpPackets(Clock::time_point send_time,
-                                   int num_packets_to_send);
+  // Collect an RTCP packet from each Sender that has one ready into
+  // `pending_packets_`, and return the number of packets and bytes collected.
+  SendCounts CollectRtcpPackets(Clock::time_point send_time);
+
+  // Collect zero or more RTP packets from each Sender into `pending_packets_`,
+  // up to a maximum of `num_packets_to_send`, and return the number of packets
+  // and bytes collected.
+  SendCounts CollectRtpPackets(Clock::time_point send_time,
+                               size_t num_packets_to_send);
 
   // Returns the maximum number of packets to send in one burst, based on the
   // given parameters.
-  static int ComputeMaxPacketsPerBurst(
+  static size_t ComputeMaxPacketsPerBurst(
       int max_burst_bitrate,
-      int packet_size,
+      size_t packet_size,
       std::chrono::milliseconds burst_interval);
 
   // Returns the maximum bitrate inferred by the given parameters.
-  static int ComputeMaxBurstBitrate(int packet_size,
-                                    int max_packets_per_burst,
+  static int ComputeMaxBurstBitrate(size_t packet_size,
+                                    size_t max_packets_per_burst,
                                     std::chrono::milliseconds burst_interval);
 
   const raw_ref<Environment> environment_;
-  const int packet_buffer_size_;
-  const std::unique_ptr<uint8_t[]> packet_buffer_;
-  const int max_packets_per_burst_;
+  const size_t max_packet_size_;
+  const size_t max_packets_per_burst_;
   const std::chrono::milliseconds burst_interval_;
   const int max_burst_bitrate_;
+
+  // Reusable burst slab and staging vector for batched packet sends.
+  std::vector<uint8_t> packet_buffer_;
+  std::vector<PacketWithMetadata> pending_packets_;
 
   // Schedules the task that calls back into this SenderPacketRouter at a later
   // time to send the next burst of packets.

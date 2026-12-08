@@ -5,7 +5,11 @@
 #include "cast/streaming/sender_packet_router.h"
 
 #include <chrono>
+#include <span>
+#include <utility>
+#include <vector>
 
+#include "cast/streaming/impl/statistics_collector.h"
 #include "cast/streaming/public/constants.h"
 #include "cast/streaming/testing/mock_environment.h"
 #include "cast/streaming/testing/simple_socket_subscriber.h"
@@ -674,6 +678,188 @@ TEST_F(SenderPacketRouterTest, SchedulesAndTransmitsAccountingForPriority) {
 
   router()->OnSenderDestroyed(kVideoReceiverSsrc);
   router()->OnSenderDestroyed(kAudioReceiverSsrc);
+}
+
+class BatchCapturingEnvironment final : public Environment {
+ public:
+  struct CapturedBatch {
+    std::vector<std::vector<uint8_t>> packets;
+    std::vector<PacketMetadata> metadata;
+  };
+
+  BatchCapturingEnvironment(ClockNowFunctionPtr now_function,
+                            TaskRunner& task_runner)
+      : Environment(now_function, task_runner, IPEndpoint{}) {
+    SetSocketStateForTesting(SocketState::kReady);
+    set_remote_endpoint(kRemoteEndpoint);
+  }
+  ~BatchCapturingEnvironment() final = default;
+
+  IPEndpoint GetBoundLocalEndpoint() const final {
+    return IPEndpoint{IPAddress::kV4LoopbackAddress(), 12345};
+  }
+
+  void SendPacket(ByteView packet, PacketMetadata metadata) final {
+    ++single_send_count_;
+  }
+
+  void SendPackets(std::span<const PacketWithMetadata> packets) final {
+    CapturedBatch batch;
+    batch.packets.reserve(packets.size());
+    batch.metadata.reserve(packets.size());
+    for (const PacketWithMetadata& packet : packets) {
+      batch.packets.emplace_back(packet.content.begin(), packet.content.end());
+      batch.metadata.push_back(packet.metadata);
+    }
+    batches_.push_back(std::move(batch));
+  }
+
+  int single_send_count() const { return single_send_count_; }
+  const std::vector<CapturedBatch>& batches() const { return batches_; }
+
+ private:
+  int single_send_count_ = 0;
+  std::vector<CapturedBatch> batches_;
+};
+
+TEST(SenderPacketRouterBatchTest,
+     BatchesRtcpAndRtpPacketsInSingleSendPacketsCall) {
+  FakeClock clock(Clock::now());
+  FakeTaskRunner task_runner(clock);
+  BatchCapturingEnvironment env(&FakeClock::now, task_runner);
+  constexpr int kBurstLimit = 5;
+  SenderPacketRouter router(env, kBurstLimit, kBurstInterval);
+
+  testing::NiceMock<MockSender> audio_sender;
+  testing::NiceMock<MockSender> video_sender;
+  router.OnSenderCreated(kAudioReceiverSsrc, &audio_sender);
+  router.OnSenderCreated(kVideoReceiverSsrc, &video_sender);
+
+  ON_CALL(audio_sender, GetStreamType())
+      .WillByDefault(Return(StreamType::kAudio));
+  ON_CALL(video_sender, GetStreamType())
+      .WillByDefault(Return(StreamType::kVideo));
+  ON_CALL(audio_sender, GetRtpResumeTime())
+      .WillByDefault(Return(SenderPacketRouter::kNever));
+  ON_CALL(video_sender, GetRtpResumeTime())
+      .WillByDefault(Return(SenderPacketRouter::kNever));
+
+  EXPECT_CALL(audio_sender, GetRtcpPacketForImmediateSend(_, _))
+      .WillOnce([](Clock::time_point send_time, ByteBuffer buffer) {
+        return MakeFakePacketWithFlag('A', send_time, buffer);
+      });
+  EXPECT_CALL(audio_sender, GetLastRtpTimestamp())
+      .WillRepeatedly(Return(RtpTimeTicks(100)));
+  EXPECT_CALL(audio_sender, GetRtpPacketForImmediateSend(_, _))
+      .WillOnce([](Clock::time_point send_time, ByteBuffer buffer) {
+        return MakeFakePacketWithFlag('a', send_time, buffer);
+      })
+      .WillOnce(&ToEmptyPacketBuffer);
+  EXPECT_CALL(audio_sender, WasLastRtpPacketRetransmission())
+      .WillOnce(Return(false));
+
+  EXPECT_CALL(video_sender, GetRtcpPacketForImmediateSend(_, _))
+      .WillOnce([](Clock::time_point send_time, ByteBuffer buffer) {
+        return MakeFakePacketWithFlag('V', send_time, buffer);
+      });
+  EXPECT_CALL(video_sender, GetLastRtpTimestamp())
+      .WillOnce(Return(RtpTimeTicks(200)))
+      .WillOnce(Return(RtpTimeTicks(210)))
+      .WillOnce(Return(RtpTimeTicks(220)));
+  EXPECT_CALL(video_sender, GetRtpPacketForImmediateSend(_, _))
+      .WillOnce([](Clock::time_point send_time, ByteBuffer buffer) {
+        return MakeFakePacketWithFlag('v', send_time, buffer);
+      })
+      .WillOnce([](Clock::time_point send_time, ByteBuffer buffer) {
+        return MakeFakePacketWithFlag('r', send_time, buffer);
+      });
+  EXPECT_CALL(video_sender, WasLastRtpPacketRetransmission())
+      .WillOnce(Return(false))
+      .WillOnce(Return(true));
+
+  router.RequestRtcpSend(kAudioReceiverSsrc);
+  router.RequestRtcpSend(kVideoReceiverSsrc);
+  router.RequestRtpSend(kAudioReceiverSsrc);
+  router.RequestRtpSend(kVideoReceiverSsrc);
+  task_runner.RunTasksUntilIdle();
+
+  EXPECT_EQ(env.single_send_count(), 0);
+  ASSERT_EQ(env.batches().size(), 1u);
+  const auto& batch = env.batches()[0];
+  ASSERT_EQ(batch.packets.size(), 5u);
+  ASSERT_EQ(batch.metadata.size(), 5u);
+
+  EXPECT_EQ(ParseFlag(batch.packets[0]), 'A');
+  EXPECT_EQ(batch.metadata[0].stream_type, StreamType::kAudio);
+  EXPECT_EQ(batch.metadata[0].rtp_timestamp, RtpTimeTicks(100));
+  EXPECT_FALSE(batch.metadata[0].is_retransmission);
+
+  EXPECT_EQ(ParseFlag(batch.packets[1]), 'V');
+  EXPECT_EQ(batch.metadata[1].stream_type, StreamType::kVideo);
+  EXPECT_EQ(batch.metadata[1].rtp_timestamp, RtpTimeTicks(200));
+  EXPECT_FALSE(batch.metadata[1].is_retransmission);
+
+  EXPECT_EQ(ParseFlag(batch.packets[2]), 'a');
+  EXPECT_EQ(batch.metadata[2].stream_type, StreamType::kAudio);
+  EXPECT_EQ(batch.metadata[2].rtp_timestamp, RtpTimeTicks(100));
+  EXPECT_FALSE(batch.metadata[2].is_retransmission);
+
+  EXPECT_EQ(ParseFlag(batch.packets[3]), 'v');
+  EXPECT_EQ(batch.metadata[3].stream_type, StreamType::kVideo);
+  EXPECT_EQ(batch.metadata[3].rtp_timestamp, RtpTimeTicks(210));
+  EXPECT_FALSE(batch.metadata[3].is_retransmission);
+
+  EXPECT_EQ(ParseFlag(batch.packets[4]), 'r');
+  EXPECT_EQ(batch.metadata[4].stream_type, StreamType::kVideo);
+  EXPECT_EQ(batch.metadata[4].rtp_timestamp, RtpTimeTicks(220));
+  EXPECT_TRUE(batch.metadata[4].is_retransmission);
+
+  router.OnSenderDestroyed(kAudioReceiverSsrc);
+  router.OnSenderDestroyed(kVideoReceiverSsrc);
+}
+
+TEST(SenderPacketRouterBatchTest,
+     GrowsBurstSlabWhenRtcpSendersExceedMaxPacketsPerBurst) {
+  FakeClock clock(Clock::now());
+  FakeTaskRunner task_runner(clock);
+  BatchCapturingEnvironment env(&FakeClock::now, task_runner);
+  constexpr int kSmallBurstLimit = 3;
+  SenderPacketRouter router(env, kSmallBurstLimit, kBurstInterval);
+
+  constexpr int kNumSenders = 5;
+  std::vector<testing::NiceMock<MockSender>> senders(kNumSenders);
+  for (int i = 0; i < kNumSenders; ++i) {
+    const Ssrc ssrc = static_cast<Ssrc>(i + 1);
+    router.OnSenderCreated(ssrc, &senders[i]);
+    ON_CALL(senders[i], GetStreamType())
+        .WillByDefault(Return(StreamType::kVideo));
+    ON_CALL(senders[i], GetLastRtpTimestamp())
+        .WillByDefault(Return(RtpTimeTicks(1000 + i)));
+    ON_CALL(senders[i], GetRtpResumeTime())
+        .WillByDefault(Return(SenderPacketRouter::kNever));
+    const char flag = static_cast<char>('0' + i);
+    EXPECT_CALL(senders[i], GetRtcpPacketForImmediateSend(_, _))
+        .WillOnce([flag](Clock::time_point send_time, ByteBuffer buffer) {
+          return MakeFakePacketWithFlag(flag, send_time, buffer);
+        });
+    router.RequestRtcpSend(ssrc);
+  }
+
+  task_runner.RunTasksUntilIdle();
+
+  EXPECT_EQ(env.single_send_count(), 0);
+  ASSERT_EQ(env.batches().size(), 1u);
+  const auto& batch = env.batches()[0];
+  ASSERT_EQ(batch.packets.size(), static_cast<size_t>(kNumSenders));
+  ASSERT_EQ(batch.metadata.size(), static_cast<size_t>(kNumSenders));
+  for (int i = 0; i < kNumSenders; ++i) {
+    EXPECT_EQ(ParseFlag(batch.packets[i]), static_cast<char>('0' + i));
+    EXPECT_EQ(batch.metadata[i].rtp_timestamp, RtpTimeTicks(1000 + i));
+  }
+
+  for (int i = 0; i < kNumSenders; ++i) {
+    router.OnSenderDestroyed(static_cast<Ssrc>(i + 1));
+  }
 }
 
 }  // namespace

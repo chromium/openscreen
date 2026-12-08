@@ -24,27 +24,33 @@ SenderPacketRouter::SenderPacketRouter(Environment& environment,
                                        int max_burst_bitrate)
     : SenderPacketRouter(
           environment,
-          ComputeMaxPacketsPerBurst(max_burst_bitrate,
-                                    environment.GetMaxPacketSize(),
-                                    kDefaultBurstInterval),
+          ComputeMaxPacketsPerBurst(
+              max_burst_bitrate,
+              static_cast<size_t>(environment.GetMaxPacketSize()),
+              kDefaultBurstInterval),
           kDefaultBurstInterval) {}
 
 SenderPacketRouter::SenderPacketRouter(Environment& environment,
-                                       int max_packets_per_burst,
+                                       size_t max_packets_per_burst,
                                        milliseconds burst_interval)
-    : BandwidthEstimator(max_packets_per_burst * environment.GetMaxPacketSize(),
-                         burst_interval,
-                         environment.now()),
+    : BandwidthEstimator(
+          saturate_cast<int>(
+              max_packets_per_burst *
+              static_cast<size_t>(environment.GetMaxPacketSize())),
+          burst_interval,
+          environment.now()),
       environment_(environment),
-      packet_buffer_size_(environment.GetMaxPacketSize()),
-      packet_buffer_(new uint8_t[packet_buffer_size_]),
+      max_packet_size_(static_cast<size_t>(environment.GetMaxPacketSize())),
       max_packets_per_burst_(max_packets_per_burst),
       burst_interval_(burst_interval),
-      max_burst_bitrate_(ComputeMaxBurstBitrate(packet_buffer_size_,
+      max_burst_bitrate_(ComputeMaxBurstBitrate(max_packet_size_,
                                                 max_packets_per_burst_,
                                                 burst_interval_)),
       alarm_(environment_->now_function(), environment_->task_runner()) {
-  OSP_CHECK_GT(packet_buffer_size_, kRequiredNetworkPacketSize);
+  OSP_CHECK_GT(max_packet_size_,
+               static_cast<size_t>(kRequiredNetworkPacketSize));
+  packet_buffer_.resize(max_packets_per_burst_ * max_packet_size_);
+  pending_packets_.reserve(max_packets_per_burst_);
 }
 
 SenderPacketRouter::~SenderPacketRouter() {
@@ -54,6 +60,18 @@ SenderPacketRouter::~SenderPacketRouter() {
 void SenderPacketRouter::OnSenderCreated(Ssrc receiver_ssrc, Sender* sender) {
   OSP_CHECK(FindEntry(receiver_ssrc) == senders_.end());
   senders_.push_back(SenderEntry{receiver_ssrc, sender, kNever, kNever});
+
+  // The packet buffer must be minimally large enough to simultaneously send an
+  // RTCP report from every sender.
+  const size_t required_slots =
+      std::max(max_packets_per_burst_, senders_.size());
+  const size_t required_bytes = required_slots * max_packet_size_;
+  if (packet_buffer_.size() < required_bytes) {
+    packet_buffer_.resize(required_bytes);
+  }
+  if (pending_packets_.capacity() < required_slots) {
+    pending_packets_.reserve(required_slots);
+  }
 
   if (senders_.size() == 1) {
     environment_->ConsumeIncomingPackets(this);
@@ -173,15 +191,25 @@ void SenderPacketRouter::ScheduleNextBurst() {
 
 void SenderPacketRouter::SendBurstOfPackets() {
   TRACE_DEFAULT_SCOPED(TraceCategory::kSender);
+  pending_packets_.clear();
+
   // Treat RTCP packets as "critical priority," and so there is no upper limit
   // on the number to send. Practically, this will always be limited by the
   // number of Senders; so, this won't be a huge number of packets.
   const Clock::time_point burst_time = environment_->now();
-  const SendCounts rtcp_sent = SendJustTheRtcpPackets(burst_time);
-  // Now send all the RTP packets, up to the maximum number allowed in a burst.
-  // Higher priority Senders' RTP packets are sent first.
-  const SendCounts rtp_sent = SendJustTheRtpPackets(
-      burst_time, max_packets_per_burst_ - rtcp_sent.num_packets);
+  const SendCounts rtcp_sent = CollectRtcpPackets(burst_time);
+  // Now collect all the RTP packets, up to the maximum number allowed in a
+  // burst. Higher priority Senders' RTP packets are sent first.
+  const size_t rtp_packets_to_send =
+      max_packets_per_burst_ > rtcp_sent.num_packets
+          ? max_packets_per_burst_ - rtcp_sent.num_packets
+          : 0;
+  const SendCounts rtp_sent =
+      CollectRtpPackets(burst_time, rtp_packets_to_send);
+  if (!pending_packets_.empty()) {
+    environment_->SendPackets(pending_packets_);
+    pending_packets_.clear();
+  }
   last_burst_time_ = burst_time;
 
   BandwidthEstimator::OnBurstComplete(rtcp_sent.num_bytes + rtp_sent.num_bytes,
@@ -194,7 +222,13 @@ void SenderPacketRouter::SendBurstOfPackets() {
   ScheduleNextBurst();
 }
 
-SenderPacketRouter::SendCounts SenderPacketRouter::SendJustTheRtcpPackets(
+ByteBuffer SenderPacketRouter::NextPacketBuffer() {
+  const size_t offset = pending_packets_.size() * max_packet_size_;
+  OSP_CHECK_LE(offset + max_packet_size_, packet_buffer_.size());
+  return ByteBuffer(packet_buffer_).subspan(offset, max_packet_size_);
+}
+
+SenderPacketRouter::SendCounts SenderPacketRouter::CollectRtcpPackets(
     Clock::time_point send_time) {
   SendCounts sent;
   for (SenderEntry& entry : senders_) {
@@ -208,12 +242,13 @@ SenderPacketRouter::SendCounts SenderPacketRouter::SendJustTheRtcpPackets(
     // burst would mean that all but the last one are old/irrelevant snapshots
     // of Sender state, and this would just thrash/confuse the Receiver.
     const ByteBuffer packet = entry.sender->GetRtcpPacketForImmediateSend(
-        send_time, ByteBuffer(packet_buffer_.get(), packet_buffer_size_));
+        send_time, NextPacketBuffer());
     if (!packet.empty()) {
-      environment_->SendPacket(
-          ByteView(packet.data(), packet.size()),
-          PacketMetadata{.stream_type = entry.sender->GetStreamType(),
-                         .rtp_timestamp = entry.sender->GetLastRtpTimestamp()});
+      pending_packets_.push_back(PacketWithMetadata{
+          .content = packet,
+          .metadata = PacketMetadata{
+              .stream_type = entry.sender->GetStreamType(),
+              .rtp_timestamp = entry.sender->GetLastRtpTimestamp()}});
       entry.next_rtcp_send_time = send_time + kRtcpReportInterval;
       ++sent.num_packets;
       sent.num_bytes += static_cast<int>(packet.size());
@@ -223,9 +258,9 @@ SenderPacketRouter::SendCounts SenderPacketRouter::SendJustTheRtcpPackets(
   return sent;
 }
 
-SenderPacketRouter::SendCounts SenderPacketRouter::SendJustTheRtpPackets(
+SenderPacketRouter::SendCounts SenderPacketRouter::CollectRtpPackets(
     Clock::time_point send_time,
-    int num_packets_to_send) {
+    size_t num_packets_to_send) {
   TRACE_DEFAULT_SCOPED(TraceCategory::kSender);
   SendCounts sent;
   for (SenderEntry& entry : senders_) {
@@ -238,16 +273,17 @@ SenderPacketRouter::SendCounts SenderPacketRouter::SendJustTheRtpPackets(
 
     for (; sent.num_packets < num_packets_to_send; ++sent.num_packets) {
       const ByteBuffer packet = entry.sender->GetRtpPacketForImmediateSend(
-          send_time, ByteBuffer(packet_buffer_.get(), packet_buffer_size_));
+          send_time, NextPacketBuffer());
       if (packet.empty()) {
         break;
       }
-      environment_->SendPacket(
-          ByteView(packet.data(), packet.size()),
-          PacketMetadata{.stream_type = entry.sender->GetStreamType(),
-                         .rtp_timestamp = entry.sender->GetLastRtpTimestamp(),
-                         .is_retransmission =
-                             entry.sender->WasLastRtpPacketRetransmission()});
+      pending_packets_.push_back(PacketWithMetadata{
+          .content = packet,
+          .metadata = PacketMetadata{
+              .stream_type = entry.sender->GetStreamType(),
+              .rtp_timestamp = entry.sender->GetLastRtpTimestamp(),
+              .is_retransmission =
+                  entry.sender->WasLastRtpPacketRetransmission()}});
       sent.num_bytes += static_cast<int>(packet.size());
     }
     entry.next_rtp_send_time = entry.sender->GetRtpResumeTime();
@@ -262,31 +298,34 @@ constexpr auto kOneSecondInMilliseconds = to_milliseconds(seconds(1));
 }  // namespace
 
 // static
-int SenderPacketRouter::ComputeMaxPacketsPerBurst(int max_burst_bitrate,
-                                                  int packet_size,
-                                                  milliseconds burst_interval) {
+size_t SenderPacketRouter::ComputeMaxPacketsPerBurst(
+    int max_burst_bitrate,
+    size_t packet_size,
+    milliseconds burst_interval) {
   OSP_CHECK_GT(max_burst_bitrate, 0);
-  OSP_CHECK_GT(packet_size, 0);
+  OSP_CHECK_GT(packet_size, 0u);
   OSP_CHECK_GT(burst_interval, milliseconds(0));
   OSP_CHECK_LE(burst_interval, kOneSecondInMilliseconds);
 
-  const int max_packets_per_second =
-      max_burst_bitrate / kBitsPerByte / packet_size;
-  const int bursts_per_second = kOneSecondInMilliseconds / burst_interval;
-  return std::max(max_packets_per_second / bursts_per_second, 1);
+  const size_t max_packets_per_second =
+      static_cast<size_t>(max_burst_bitrate / kBitsPerByte) / packet_size;
+  const size_t bursts_per_second =
+      static_cast<size_t>(kOneSecondInMilliseconds / burst_interval);
+  return std::max<size_t>(max_packets_per_second / bursts_per_second, 1);
 }
 
 // static
-int SenderPacketRouter::ComputeMaxBurstBitrate(int packet_size,
-                                               int max_packets_per_burst,
+int SenderPacketRouter::ComputeMaxBurstBitrate(size_t packet_size,
+                                               size_t max_packets_per_burst,
                                                milliseconds burst_interval) {
-  OSP_CHECK_GT(packet_size, 0);
-  OSP_CHECK_GT(max_packets_per_burst, 0);
+  OSP_CHECK_GT(packet_size, 0u);
+  OSP_CHECK_GT(max_packets_per_burst, 0u);
   OSP_CHECK_GT(burst_interval, milliseconds(0));
   OSP_CHECK_LE(burst_interval, kOneSecondInMilliseconds);
 
   const int64_t max_bits_per_burst =
-      int64_t{packet_size} * kBitsPerByte * max_packets_per_burst;
+      static_cast<int64_t>(packet_size) * kBitsPerByte *
+      static_cast<int64_t>(max_packets_per_burst);
   const int bursts_per_second = kOneSecondInMilliseconds / burst_interval;
   return saturate_cast<int>(max_bits_per_burst * bursts_per_second);
 }

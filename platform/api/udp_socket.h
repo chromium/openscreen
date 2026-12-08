@@ -9,6 +9,7 @@
 #include <stdint.h>  // uint8_t
 
 #include <memory>
+#include <span>
 
 #include "build/build_config.h"
 #include "platform/api/network_interface.h"
@@ -51,7 +52,8 @@ class UdpSocket {
     //   UdpSocket::JoinMulticastGroup(...)
     virtual void OnError(UdpSocket* socket, const Error& error) = 0;
 
-    // Method called when an error occurs during a SendMessage call.
+    // Method called when an error occurs during a SendMessage or SendMessages
+    // call.
     virtual void OnSendError(UdpSocket* socket, const Error& error) = 0;
 
     // Method called when a packet is read.
@@ -135,6 +137,14 @@ class UdpSocket {
   // called to indicate this. Error::Code::kAgain indicates the operation would
   // block, which can be expected during normal operation.
   virtual void SendMessage(ByteView data, const IPEndpoint& dest) = 0;
+
+  // Optional: Sends multiple messages to the same destination. Default
+  // implementation falls back to calling SendMessage() for each message.
+  // Platform implementations may override this to batch syscalls or IPCs
+  // (e.g., UDP GSO, sendmmsg(), or batched Mojo IPC). If an error occurs,
+  // Client::OnSendError() will be called.
+  virtual void SendMessages(std::span<const ByteView> messages,
+                            const IPEndpoint& dest);
 
   // Sets the DSCP value to use for all messages sent from this socket. DSCP is
   // only a QoS hint, so this is best-effort: if the platform rejects the value,

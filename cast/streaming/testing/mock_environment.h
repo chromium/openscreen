@@ -5,6 +5,8 @@
 #ifndef CAST_STREAMING_TESTING_MOCK_ENVIRONMENT_H_
 #define CAST_STREAMING_TESTING_MOCK_ENVIRONMENT_H_
 
+#include <span>
+
 #include "cast/streaming/public/environment.h"
 #include "gmock/gmock.h"
 
@@ -24,6 +26,12 @@ class MockEnvironment : public Environment {
               SendPacket,
               (ByteView packet, PacketMetadata metadata),
               (override));
+
+  void SendPackets(std::span<const PacketWithMetadata> packets) override {
+    for (const PacketWithMetadata& packet : packets) {
+      SendPacket(packet.content, packet.metadata);
+    }
+  }
 
   // Used for intercepting socket buffer size configuration from the
   // implementation under test.

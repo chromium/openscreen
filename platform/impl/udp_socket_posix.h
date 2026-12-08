@@ -5,6 +5,9 @@
 #ifndef PLATFORM_IMPL_UDP_SOCKET_POSIX_H_
 #define PLATFORM_IMPL_UDP_SOCKET_POSIX_H_
 
+#include <span>
+
+#include "build/build_config.h"
 #include "platform/api/udp_socket.h"
 #include "platform/impl/platform_client_posix.h"
 #include "platform/impl/socket_handle_posix.h"
@@ -14,6 +17,7 @@
 
 namespace openscreen {
 
+class SocketAddressPosix;
 class UdpSocketReaderPosix;
 
 // Threading: All public methods must be called on the same thread--the one
@@ -44,12 +48,18 @@ class UdpSocketPosix : public UdpSocket {
   void JoinMulticastGroup(const IPAddress& address,
                           NetworkInterfaceIndex ifindex) override;
   void SendMessage(ByteView data, const IPEndpoint& dest) override;
+  void SendMessages(std::span<const ByteView> messages,
+                    const IPEndpoint& dest) override;
   void SetDscp(DscpMode mode) override;
   void SetReuseAddress(bool enabled) override;
   void SetReceiveBufferSize(size_t size) override;
   void SetSendBufferSize(size_t size) override;
 
   const SocketHandle& GetHandle() const;
+
+#if ENABLE_UDP_GSO
+  bool is_gso_supported_for_testing() const { return gso_supported_; }
+#endif  // ENABLE_UDP_GSO
 
  protected:
   friend class UdpSocketReaderPosix;
@@ -66,6 +76,22 @@ class UdpSocketPosix : public UdpSocket {
 
   bool is_closed() const { return handle_.fd < 0; }
   void Close();
+  bool SendSingleMessage(ByteView data, const SocketAddressPosix& dest_address);
+
+#if ENABLE_UDP_GSO
+  enum class GsoResult { kSent, kFallbackToMmsg, kError };
+  void SendMessagesGso(std::span<const ByteView> messages,
+                       const SocketAddressPosix& dest_address);
+  GsoResult TrySendMessagesGso(std::span<const ByteView> messages,
+                               size_t total_bytes,
+                               const SocketAddressPosix& dest_address);
+  // Sends `messages` via sendmmsg() (or sendmsg() for a single message).
+  // Returns false on a fatal/socket error (already reported via
+  // Client::OnSendError()); callers must not re-send `messages` because a
+  // prefix of the batch may already have been transmitted.
+  bool SendMessagesMmsg(std::span<const ByteView> messages,
+                        const SocketAddressPosix& dest_address);
+#endif  // ENABLE_UDP_GSO
 
   // Task runner to use for queuing `client_` callbacks.
   const raw_ref<TaskRunner> task_runner_;
@@ -91,6 +117,10 @@ class UdpSocketPosix : public UdpSocket {
 
   // Whether Bind() sets SO_REUSEADDR (and SO_REUSEPORT on Apple platforms).
   bool reuse_address_ = false;
+
+#if ENABLE_UDP_GSO
+  bool gso_supported_ = true;
+#endif  // ENABLE_UDP_GSO
 
   WeakPtrFactory<UdpSocketPosix> weak_factory_{this};
 

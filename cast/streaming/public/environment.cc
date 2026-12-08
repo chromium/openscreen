@@ -5,7 +5,9 @@
 #include "cast/streaming/public/environment.h"
 
 #include <algorithm>
+#include <array>
 #include <utility>
+#include <vector>
 
 #include "cast/streaming/impl/rtp_defines.h"
 #include "platform/api/task_runner.h"
@@ -126,6 +128,39 @@ void Environment::SendPacket(ByteView packet, PacketMetadata metadata) {
   }
   if (statistics_collector_) {
     statistics_collector_->CollectPacketSentEvent(packet, metadata);
+  }
+}
+
+void Environment::SendPackets(std::span<const PacketWithMetadata> packets) {
+  if (packets.empty()) {
+    return;
+  }
+  OSP_CHECK(remote_endpoint_.address);
+  OSP_CHECK_NE(remote_endpoint_.port, 0);
+  if (socket_) {
+    constexpr size_t kInlineCapacity = 64;
+    if (packets.size() <= kInlineCapacity) {
+      std::array<ByteView, kInlineCapacity> views;
+      for (size_t i = 0; i < packets.size(); ++i) {
+        views[i] = packets[i].content;
+      }
+      socket_->SendMessages(
+          std::span<const ByteView>(views).first(packets.size()),
+          remote_endpoint_);
+    } else {
+      std::vector<ByteView> views;
+      views.reserve(packets.size());
+      for (const PacketWithMetadata& packet : packets) {
+        views.push_back(packet.content);
+      }
+      socket_->SendMessages(views, remote_endpoint_);
+    }
+  }
+  if (statistics_collector_) {
+    for (const PacketWithMetadata& packet : packets) {
+      statistics_collector_->CollectPacketSentEvent(packet.content,
+                                                    packet.metadata);
+    }
   }
 }
 
