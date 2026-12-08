@@ -7,8 +7,9 @@
 namespace openscreen::cast {
 
 MockEnvironment::MockEnvironment(ClockNowFunctionPtr now_function,
-                                 TaskRunner& task_runner)
-    : Environment(now_function, task_runner) {}
+                                 TaskRunner& task_runner,
+                                 const IPEndpoint& local_endpoint)
+    : Environment(now_function, task_runner, local_endpoint) {}
 
 MockEnvironment::~MockEnvironment() = default;
 

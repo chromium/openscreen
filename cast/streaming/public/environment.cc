@@ -23,7 +23,9 @@ Environment::SocketSubscriber::~SocketSubscriber() = default;
 Environment::Environment(ClockNowFunctionPtr now_function,
                          TaskRunner& task_runner,
                          const IPEndpoint& local_endpoint)
-    : now_function_(now_function), task_runner_(task_runner) {
+    : now_function_(now_function),
+      task_runner_(task_runner),
+      local_endpoint_(local_endpoint) {
   OSP_CHECK(now_function_);
   ErrorOr<std::unique_ptr<UdpSocket>> result =
       UdpSocket::Create(*task_runner_, this, local_endpoint);
@@ -88,11 +90,16 @@ void Environment::DropIncomingPackets() {
 }
 
 int Environment::GetMaxPacketSize() const {
-  // Return hard-coded values for UDP over wired Ethernet (which is a smaller
-  // MTU than typical defaults for UDP over 802.11 wireless). Performance would
-  // be more-optimized if the network were probed for the actual value. See
-  // discussion in rtp_defines.h.
-  switch (remote_endpoint_.address.version()) {
+  // Use the standard 1500-byte Ethernet MTU minus IP/UDP headers. Although
+  // 802.11 supports larger MAC frames, OS Wi-Fi stacks default to a 1500-byte
+  // IP MTU for Ethernet bridging and legacy Cast receivers cap receive buffers
+  // at 1500 bytes (so probing higher requires receiver opt-in). Sub-1500 paths
+  // (e.g., VPNs/tunnels) would instead benefit from downward path MTU
+  // discovery. See discussion in rtp_defines.h.
+  const IPAddress::Version version = remote_endpoint_.address
+                                         ? remote_endpoint_.address.version()
+                                         : local_endpoint_.address.version();
+  switch (version) {
     case IPAddress::Version::kV4:
       return kMaxRtpPacketSizeForIpv4UdpOnEthernet;
     case IPAddress::Version::kV6:

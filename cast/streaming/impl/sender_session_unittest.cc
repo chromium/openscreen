@@ -11,11 +11,15 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "cast/streaming/capture_configs.h"
 #include "cast/streaming/impl/compound_rtcp_builder.h"
 #include "cast/streaming/impl/message_constants.h"
+#include "cast/streaming/impl/packet_util.h"
 #include "cast/streaming/impl/rtcp_session.h"
+#include "cast/streaming/impl/rtp_defines.h"
+#include "cast/streaming/impl/rtp_packetizer.h"
 #include "cast/streaming/input.pb.h"
 #include "cast/streaming/public/capture_recommendations.h"
 #include "cast/streaming/public/constants.h"
@@ -24,6 +28,7 @@
 #include "cast/streaming/public/encoded_frame.h"
 #include "cast/streaming/public/protobuf_messenger.h"
 #include "cast/streaming/public/receiver_message.h"
+#include "cast/streaming/rtp_time.h"
 #include "cast/streaming/testing/mock_environment.h"
 #include "cast/streaming/testing/simple_message_port.h"
 #include "gmock/gmock.h"
@@ -1984,6 +1989,69 @@ TEST_F(SenderSessionTest,
 
   senders.audio_sender.reset();
   senders.video_sender.reset();
+}
+
+TEST_F(SenderSessionTest, UsesIpv6MaxPacketSizeForIpv6RemoteAddress) {
+  session_.reset();
+  message_port_ = std::make_unique<SimpleMessagePort>("receiver-12345");
+  environment_ = MakeEnvironment();  // Defaults to IPEndpoint::kAnyV4().
+
+  SenderSession::Configuration config{IPAddress::kV6LoopbackAddress(),
+                                      client_,
+                                      environment_.get(),
+                                      message_port_.get(),
+                                      "sender-12345",
+                                      "receiver-12345",
+                                      /* use_android_rtp_hack */ true,
+                                      /* use_dscp */ true};
+  session_ = std::make_unique<SenderSession>(std::move(config));
+  EXPECT_EQ(0, session_->GetEstimatedNetworkBandwidth());
+
+  NegotiateMirroringWithValidConfigs();
+  SenderSession::ConfiguredSenders senders;
+  EXPECT_CALL(client_, OnNegotiated(session_.get(), _, _))
+      .WillOnce([&senders](const SenderSession*,
+                           SenderSession::ConfiguredSenders configured,
+                           capture_recommendations::Recommendations) {
+        senders = std::move(configured);
+      });
+  message_port_->ReceiveMessage(ConstructAnswerFromOffer(CastMode::kMirroring));
+  task_runner_.RunTasksUntilIdle();
+  ASSERT_TRUE(senders.video_sender);
+
+  std::vector<std::vector<uint8_t>> sent_packets;
+  ON_CALL(*environment_, SendPacket(_, _))
+      .WillByDefault([&sent_packets](ByteView packet, PacketMetadata) {
+        sent_packets.emplace_back(packet.begin(), packet.end());
+      });
+
+  // Fits in one IPv4 Ethernet packet (1472 bytes), but must split into two
+  // packets when capped to the IPv6 Ethernet limit (1452 bytes).
+  EncodedFrame frame;
+  frame.frame_id = senders.video_sender->GetNextFrameId();
+  frame.referenced_frame_id = frame.frame_id;
+  frame.dependency = EncodedFrame::Dependency::kKeyFrame;
+  frame.rtp_timestamp = RtpTimeTicks() + RtpTimeDelta::FromTicks(900);
+  frame.reference_time = FakeClock::now();
+  std::vector<uint8_t> payload(kMaxRtpPacketSizeForIpv4UdpOnEthernet -
+                               RtpPacketizer::kMaxRtpHeaderSize);
+  frame.data = payload;
+  ASSERT_EQ(Sender::OK, senders.video_sender->EnqueueFrame(frame));
+
+  task_runner_.RunTasksUntilIdle();
+  ASSERT_FALSE(sent_packets.empty());
+
+  int rtp_packet_count = 0;
+  for (const auto& packet : sent_packets) {
+    EXPECT_LE(packet.size(),
+              static_cast<size_t>(kMaxRtpPacketSizeForIpv6UdpOnEthernet));
+    if (InspectPacketForRouting(packet).first == ApparentPacketType::RTP) {
+      ++rtp_packet_count;
+    }
+  }
+  EXPECT_EQ(2, rtp_packet_count);
+
+  senders = {};
 }
 
 }  // namespace openscreen::cast

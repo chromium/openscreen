@@ -315,15 +315,8 @@ SenderSession::SenderSession(Configuration config)
           OSP_LOG_WARN << "Failed to send INPUT message: " << error;
         }
       }),
-      packet_router_(*config_.environment),
       inactivity_alarm_(config_.environment->now_function(),
                         config_.environment->task_runner()) {
-  packet_router_.SetPacketActivityCallbacks(
-      SenderPacketRouter::PacketActivityCallbacks{
-          .on_outbound_packet_sent = [this] { OnOutboundPacketSent(); },
-          .on_rtcp_received = [this] { OnRtcpPacketReceived(); },
-          .on_all_senders_destroyed = [this] { DisarmInactivityTimer(); },
-      });
   messenger_.SetHandler(ReceiverMessage::Type::kInput,
                         [this](ErrorOr<ReceiverMessage> message) {
                           this->OnInputMessage(std::move(message));
@@ -394,7 +387,7 @@ Error SenderSession::RequestCapabilities() {
 }
 
 int SenderSession::GetEstimatedNetworkBandwidth() const {
-  return packet_router_.ComputeNetworkBandwidth();
+  return packet_router_ ? packet_router_->ComputeNetworkBandwidth() : 0;
 }
 
 void SenderSession::SetStatsClient(SenderStatsClient* client) {
@@ -607,7 +600,8 @@ std::unique_ptr<Sender> SenderSession::CreateSender(Ssrc receiver_ssrc,
                        /* is_pli_enabled*/ true,
                        ToStreamType(type, config_.use_android_rtp_hack)};
   OSP_DCHECK(config.IsValid());
-  return std::make_unique<SenderImpl>(*config_.environment, packet_router_,
+  OSP_CHECK(packet_router_);
+  return std::make_unique<SenderImpl>(*config_.environment, *packet_router_,
                                       std::move(config), type);
 }
 
@@ -659,6 +653,15 @@ SenderSession::ConfiguredSenders SenderSession::SelectSenders(
       config_.remote_address, static_cast<uint16_t>(answer.udp_port)});
   OSP_LOG_INFO << "Streaming to " << config_.environment->remote_endpoint()
                << "...";
+  if (!packet_router_) {
+    packet_router_.emplace(*config_.environment);
+    packet_router_->SetPacketActivityCallbacks(
+        SenderPacketRouter::PacketActivityCallbacks{
+            .on_outbound_packet_sent = [this] { OnOutboundPacketSent(); },
+            .on_rtcp_received = [this] { OnRtcpPacketReceived(); },
+            .on_all_senders_destroyed = [this] { DisarmInactivityTimer(); },
+        });
+  }
 
   ConfiguredSenders senders;
   if (config_.enable_dscp) {

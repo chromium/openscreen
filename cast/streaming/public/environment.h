@@ -168,9 +168,12 @@ class Environment : public UdpSocket::Client {
   // constructor, or null if socket creation failed.
   const std::unique_ptr<UdpSocket> socket_;
 
+  // The local endpoint passed into the constructor, used as a fallback address
+  // family before `remote_endpoint_` is set.
+  const IPEndpoint local_endpoint_;
+
   // These are externally set/cleared. Behaviors are described in getter/setter
   // method comments above.
-  IPEndpoint local_endpoint_{};
   IPEndpoint remote_endpoint_{};
   raw_ptr<PacketConsumer> packet_consumer_ = nullptr;
   SocketState state_ = SocketState::kStarting;

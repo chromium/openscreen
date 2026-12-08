@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "cast/streaming/impl/rtp_defines.h"
 #include "cast/streaming/impl/statistics_collector.h"
 #include "cast/streaming/public/constants.h"
 #include "cast/streaming/testing/mock_environment.h"
@@ -165,6 +166,7 @@ class SenderPacketRouterTest : public testing::Test {
   ~SenderPacketRouterTest() override = default;
 
   MockEnvironment* env() { return &env_; }
+  FakeTaskRunner& task_runner() { return task_runner_; }
   SenderPacketRouter* router() { return &router_; }
   MockSender* audio_sender() { return &audio_sender_; }
   MockSender* video_sender() { return &video_sender_; }
@@ -860,6 +862,28 @@ TEST(SenderPacketRouterBatchTest,
   for (int i = 0; i < kNumSenders; ++i) {
     router.OnSenderDestroyed(static_cast<Ssrc>(i + 1));
   }
+}
+
+TEST_F(SenderPacketRouterTest, EnvironmentGetMaxPacketSizeRespectsIpVersion) {
+  // Without a remote endpoint set, fall back to the local endpoint's family.
+  testing::NiceMock<MockEnvironment> env_v4(&FakeClock::now, task_runner(),
+                                            IPEndpoint::kAnyV4());
+  EXPECT_EQ(kMaxRtpPacketSizeForIpv4UdpOnEthernet, env_v4.GetMaxPacketSize());
+
+  testing::NiceMock<MockEnvironment> env_v6(&FakeClock::now, task_runner(),
+                                            IPEndpoint::kAnyV6());
+  EXPECT_EQ(kMaxRtpPacketSizeForIpv6UdpOnEthernet, env_v6.GetMaxPacketSize());
+
+  // Once a remote endpoint is set, prefer its address family even if it
+  // differs from the local fallback.
+  env_v4.set_remote_endpoint(kRemoteEndpoint);
+  EXPECT_EQ(kMaxRtpPacketSizeForIpv6UdpOnEthernet, env_v4.GetMaxPacketSize());
+
+  // Clearing the remote endpoint falls back to the local endpoint's family.
+  env_v6.set_remote_endpoint(IPEndpoint{{127, 0, 0, 1}, 2344});
+  EXPECT_EQ(kMaxRtpPacketSizeForIpv4UdpOnEthernet, env_v6.GetMaxPacketSize());
+  env_v6.set_remote_endpoint(IPEndpoint{});
+  EXPECT_EQ(kMaxRtpPacketSizeForIpv6UdpOnEthernet, env_v6.GetMaxPacketSize());
 }
 
 }  // namespace

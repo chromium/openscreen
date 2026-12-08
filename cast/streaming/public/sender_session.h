@@ -376,8 +376,11 @@ class SenderSession final : private DataSessionBase::Delegate {
   // messages.
   ProtobufMessenger<InputMessage> input_messenger_;
 
-  // The packet router used for RTP/RTCP messaging across all senders.
-  SenderPacketRouter packet_router_;
+  // The packet router used for RTP/RTCP messaging across all senders. Lazily
+  // constructed in SelectSenders() after `config_.environment` has its remote
+  // endpoint set so GetMaxPacketSize() observes the receiver's IP address
+  // family, and reused across renegotiations.
+  std::optional<SenderPacketRouter> packet_router_;
 
   // Each negotiation has its own sequence number, and the receiver replies
   // with the same sequence number that we send. Each message to the receiver

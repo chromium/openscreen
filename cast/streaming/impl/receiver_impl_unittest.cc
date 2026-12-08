@@ -339,6 +339,8 @@ class ReceiverTest : public testing::Test {
   }
 
   ReceiverImpl* receiver() { return receiver_.get(); }
+  MockEnvironment* env() { return &env_; }
+  FakeTaskRunner& task_runner() { return task_runner_; }
   MockSender* sender() { return &sender_; }
   MockConsumer* consumer() { return &consumer_; }
 
@@ -1527,6 +1529,71 @@ TEST_F(ReceiverTest, ReportPlayoutEventWithZeroDelay) {
   receiver()->ReportPlayoutEvent(kPlayedOutFrame.frame_id,
                                  kPlayedOutFrame.rtp_timestamp, now());
   AdvanceClockAndRunTasks(kRtcpReportInterval + kOneWayNetworkDelay);
+}
+
+TEST_F(ReceiverTest, CapsRtcpPacketSizeToIpv6Limit) {
+  const Clock::time_point start_time = FakeClock::now();
+  ExchangeInitialReportPackets(start_time);
+
+  std::vector<size_t> sent_packet_sizes;
+  ON_CALL(*env(), SendPacket(_, _))
+      .WillByDefault([&](ByteView packet, PacketMetadata) {
+        sent_packet_sizes.push_back(packet.size());
+        task_runner().PostTaskWithDelay(
+            [sender = sender(), copy_of_packet = std::vector<uint8_t>(
+                                    packet.begin(), packet.end())]() mutable {
+              sender->OnPacketFromReceiver(std::move(copy_of_packet));
+            },
+            kOneWayNetworkDelay);
+      });
+
+  // Deliver 9 incomplete frames (each missing packet 1) sized so receiver
+  // event logs exactly fill the 1452-byte IPv6 RTCP limit after frame 7 (8
+  // RR + 20 RRTR + 64 CastFeedback + 12 ReceiverLog header + 7 * 172 + 144 =
+  // 1452), while frame 8 (20 bytes) would fit only under the larger 1472-byte
+  // IPv4 limit. This avoids mid-frame log truncation while proving `SendRtcp()`
+  // resized `rtcp_buffer_` from the initial IPv4 default to IPv6.
+  constexpr int kMaxPayloadPerPacket =
+      kMaxRtpPacketSize - RtpPacketizer::kMaxRtpHeaderSize;
+  constexpr int kReceivedPacketsPerFrame[] = {41, 41, 41, 41, 41,
+                                              41, 41, 34, 3};
+  for (int i = 0; i < 9; ++i) {
+    const int total_packets = kReceivedPacketsPerFrame[i] + 1;
+    std::vector<uint8_t> payload(total_packets * kMaxPayloadPerPacket);
+    std::vector<FramePacketId> packets_with_gap;
+    packets_with_gap.reserve(kReceivedPacketsPerFrame[i]);
+    packets_with_gap.push_back(0);
+    for (int p = 2; p < total_packets; ++p) {
+      packets_with_gap.push_back(static_cast<FramePacketId>(p));
+    }
+
+    EncodedFrame frame;
+    frame.frame_id = FrameId::first() + i;
+    frame.dependency = i == 0 ? EncodedFrame::Dependency::kKeyFrame
+                              : EncodedFrame::Dependency::kDependent;
+    frame.referenced_frame_id = i == 0 ? frame.frame_id : (frame.frame_id - 1);
+    frame.rtp_timestamp = SimulatedFrame::GetRtpStartTime() +
+                          RtpTimeDelta::FromDuration(
+                              SimulatedFrame::kFrameDuration * i, kRtpTimebase);
+    frame.reference_time = start_time + SimulatedFrame::kFrameDuration * i;
+    frame.data = payload;
+
+    sender()->SetFrameBeingSent(frame);
+    sender()->SendRtpPackets(packets_with_gap);
+  }
+
+  AdvanceClockAndRunTasks(kOneWayNetworkDelay);
+  AdvanceClockAndRunTasks(milliseconds(30) + kOneWayNetworkDelay);
+
+  ASSERT_FALSE(sent_packet_sizes.empty());
+  bool saw_exact_ipv6_packet = false;
+  for (size_t size : sent_packet_sizes) {
+    EXPECT_LE(size, static_cast<size_t>(kMaxRtpPacketSizeForIpv6UdpOnEthernet));
+    if (size == static_cast<size_t>(kMaxRtpPacketSizeForIpv6UdpOnEthernet)) {
+      saw_exact_ipv6_packet = true;
+    }
+  }
+  EXPECT_TRUE(saw_exact_ipv6_packet);
 }
 
 }  // namespace

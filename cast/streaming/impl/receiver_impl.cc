@@ -561,6 +561,11 @@ void ReceiverImpl::SendRtcp() {
   rtcp_builder_->IncludeFeedbackInNextPacket(std::move(packet_nacks),
                                              std::move(frame_acks));
   last_rtcp_send_time_ = now_();
+  const size_t max_packet_size =
+      static_cast<size_t>(packet_router_->max_packet_size());
+  if (rtcp_buffer_.size() != max_packet_size) {
+    rtcp_buffer_.resize(max_packet_size);
+  }
   packet_router_->SendRtcpPacket(
       rtcp_builder_->BuildPacket(last_rtcp_send_time_, rtcp_buffer_));
 

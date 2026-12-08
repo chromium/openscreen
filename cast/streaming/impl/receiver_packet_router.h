@@ -44,6 +44,8 @@ class ReceiverPacketRouter final : public Environment::PacketConsumer {
   explicit ReceiverPacketRouter(Environment& environment);
   ~ReceiverPacketRouter() final;
 
+  int max_packet_size() const { return environment_->GetMaxPacketSize(); }
+
   // Called from a PacketConsumer constructor/destructor to register/deregister
   // a PacketConsumer instance that processes RTP/RTCP packets from a Sender
   // having the given SSRC.
