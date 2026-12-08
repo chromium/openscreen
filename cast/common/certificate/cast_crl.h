@@ -80,6 +80,19 @@ std::unique_ptr<CastCRL> ParseAndVerifyCRL(const std::string& crl_proto,
                                            const DateTime& time,
                                            TrustStore* trust_store);
 
+// Parses and verifies a fallback CRL whose validity window is anchored to
+// `build_time` (valid for 20 weeks from `build_time`, so `verification_time`
+// must fall within `[build_time, build_time + 20 weeks]`) rather than the
+// CRL's embedded timestamps, and whose issuer certificate is validated at
+// `issuer_verification_time`. Returns nullptr if verification fails or
+// `build_time` is invalid or out of range.
+std::unique_ptr<CastCRL> ParseAndVerifyFallbackCRL(
+    const std::string& crl_proto,
+    const DateTime& verification_time,
+    const DateTime& build_time,
+    const DateTime& issuer_verification_time,
+    TrustStore* trust_store);
+
 }  // namespace openscreen::cast
 
 #endif  // CAST_COMMON_CERTIFICATE_CAST_CRL_H_

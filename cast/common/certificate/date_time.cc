@@ -6,6 +6,9 @@
 
 #include <time.h>
 
+#include <chrono>
+#include <optional>
+
 #include "util/osp_logging.h"
 
 namespace openscreen::cast {
@@ -98,6 +101,26 @@ std::chrono::seconds DateTimeToSeconds(const DateTime& time) {
   sec = timegm(&tm);
 #endif
   return std::chrono::seconds(sec);
+}
+
+std::optional<std::chrono::sys_seconds> DateTimeToSysSeconds(
+    const DateTime& date_time) {
+  if (date_time.year > kMaxValidYear || date_time.hour > 23 ||
+      date_time.minute > 59 || date_time.second > 60) {
+    return std::nullopt;
+  }
+  const std::chrono::year_month_day ymd{
+      std::chrono::year{static_cast<int>(date_time.year)},
+      std::chrono::month{static_cast<unsigned>(date_time.month)},
+      std::chrono::day{static_cast<unsigned>(date_time.day)}};
+  if (!ymd.ok()) {
+    return std::nullopt;
+  }
+  // RFC 5280 permits leap second 60 in UTCTime/GeneralizedTime; clamp to 59
+  // because std::chrono::sys_seconds (POSIX time) has no leap seconds.
+  const uint8_t second = date_time.second == 60 ? 59 : date_time.second;
+  return std::chrono::sys_days{ymd} + std::chrono::hours{date_time.hour} +
+         std::chrono::minutes{date_time.minute} + std::chrono::seconds{second};
 }
 
 }  // namespace openscreen::cast

@@ -230,6 +230,7 @@ openscreen_source_set("unittests") {
     "../../third_party/googletest:gmock",
     "../../third_party/googletest:gtest",
     "../../util",
+    "certificate/proto:certificate_proto",
     "certificate/proto:certificate_unittest_proto",
     "channel/proto:channel_proto",
   ]

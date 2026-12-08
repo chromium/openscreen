@@ -33,6 +33,12 @@ enum class CRLPolicy {
 
   // Revocation is always checked. A missing CRL results in failure.
   kCrlRequired,
+
+  // Revocation is always checked. Any provided `fallback_crl` is checked
+  // alongside a device `crl` so a stale device CRL cannot shadow a revoking
+  // fallback CRL. If no device CRL is provided, revocation is checked via
+  // `fallback_crl`; missing both returns Error::Code::kFallbackCrlInvalid.
+  kCrlRequiredWithFallback,
 };
 
 // Verifies a cast device certificate given a chain of DER-encoded certificates.
@@ -76,6 +82,21 @@ enum class CRLPolicy {
     const CastCRL* crl,
     CRLPolicy crl_policy,
     TrustStore* trust_store);
+
+// Overload supporting a fallback CRL under
+// `CRLPolicy::kCrlRequiredWithFallback`. When non-null, `*used_fallback_crl` is
+// initialized to false and set to true if verification succeeds solely via
+// `fallback_crl` (no device `crl` was provided).
+[[nodiscard]] Error VerifyDeviceCert(
+    const std::vector<std::string>& der_certs,
+    const DateTime& time,
+    std::unique_ptr<ParsedCertificate>* target_cert,
+    CastDeviceCertPolicy* policy,
+    const CastCRL* crl,
+    const CastCRL* fallback_crl,
+    CRLPolicy crl_policy,
+    TrustStore* trust_store,
+    bool* used_fallback_crl = nullptr);
 
 }  // namespace openscreen::cast
 

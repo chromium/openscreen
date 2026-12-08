@@ -7,13 +7,17 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "cast/common/certificate/cast_crl.h"
 #include "cast/common/certificate/date_time.h"
+#include "cast/common/certificate/proto/revocation.pb.h"
 #include "cast/common/certificate/testing/test_helpers.h"
+#include "cast/common/public/parsed_certificate.h"
 #include "cast/common/public/trust_store.h"
 #include "gtest/gtest.h"
 #include "openssl/pem.h"
 #include "platform/test/paths.h"
 #include "util/crypto/pem_helpers.h"
+#include "util/crypto/sha2.h"
 #include "util/no_destructor.h"
 
 namespace openscreen::cast {
@@ -638,6 +642,117 @@ TEST(VerifyCastDeviceCertTest, TimeDateConversionValidate) {
   EXPECT_EQ(org_date.day, converted_date.day);
   EXPECT_EQ(org_date.month, converted_date.month);
   EXPECT_EQ(org_date.year, converted_date.year);
+}
+
+TEST(VerifyCastDeviceCertTest, FallbackCrlPolicyAndShadowingPrevention) {
+  std::vector<std::string> certs = ReadCertificatesFromPemFile(
+      GetSpecificTestDataPath() + "certificates/chromecast_gen1.pem");
+  ASSERT_FALSE(certs.empty());
+
+  std::unique_ptr<TrustStore> trust_store = CastTrustStore::Create();
+  DateTime time = AprilFirst2016();
+
+  ErrorOr<std::unique_ptr<ParsedCertificate>> parsed_leaf =
+      ParsedCertificate::ParseFromDER(ByteViewFromString(certs[0]));
+  ASSERT_TRUE(parsed_leaf);
+  ErrorOr<std::string> leaf_spki_hash =
+      SHA256HashString(parsed_leaf.value()->GetSpkiTlv());
+  ASSERT_TRUE(leaf_spki_hash);
+
+  DateTime crl_start = CreateDate(2016, 1, 1);
+  DateTime crl_end = CreateDate(2016, 12, 31);
+  proto::TbsCrl clean_tbs;
+  clean_tbs.set_not_before_seconds(DateTimeToSeconds(crl_start).count());
+  clean_tbs.set_not_after_seconds(DateTimeToSeconds(crl_end).count());
+  CastCRL clean_crl(clean_tbs, crl_end);
+
+  proto::TbsCrl revoking_tbs = clean_tbs;
+  revoking_tbs.add_revoked_public_key_hashes(leaf_spki_hash.value());
+  CastCRL revoking_crl(revoking_tbs, crl_end);
+
+  DateTime expired_start = CreateDate(2015, 1, 1);
+  DateTime expired_end = CreateDate(2015, 12, 31);
+  proto::TbsCrl expired_tbs;
+  expired_tbs.set_not_before_seconds(DateTimeToSeconds(expired_start).count());
+  expired_tbs.set_not_after_seconds(DateTimeToSeconds(expired_end).count());
+  CastCRL expired_crl(expired_tbs, expired_end);
+
+  std::unique_ptr<ParsedCertificate> target_cert;
+  CastDeviceCertPolicy policy;
+  bool used_fallback = false;
+
+  // 1. No device CRL, clean fallback CRL -> succeeds via fallback.
+  EXPECT_EQ(Error::Code::kNone,
+            VerifyDeviceCert(certs, time, &target_cert, &policy, nullptr,
+                             &clean_crl, CRLPolicy::kCrlRequiredWithFallback,
+                             trust_store.get(), &used_fallback)
+                .code());
+  EXPECT_TRUE(used_fallback);
+
+  // 2. No device CRL, revoking fallback CRL -> revoked by fallback.
+  EXPECT_EQ(Error::Code::kCertsRevokedByFallbackCrl,
+            VerifyDeviceCert(certs, time, &target_cert, &policy, nullptr,
+                             &revoking_crl, CRLPolicy::kCrlRequiredWithFallback,
+                             trust_store.get(), &used_fallback)
+                .code());
+  EXPECT_FALSE(used_fallback);
+
+  // 3. Stale (non-revoking) device CRL cannot shadow a revoking fallback CRL.
+  EXPECT_EQ(Error::Code::kCertsRevokedByFallbackCrl,
+            VerifyDeviceCert(certs, time, &target_cert, &policy, &clean_crl,
+                             &revoking_crl, CRLPolicy::kCrlRequiredWithFallback,
+                             trust_store.get(), &used_fallback)
+                .code());
+  EXPECT_FALSE(used_fallback);
+
+  // 4. Valid device CRL, missing/expired fallback CRL -> succeeds without
+  // fallback.
+  EXPECT_EQ(Error::Code::kNone,
+            VerifyDeviceCert(certs, time, &target_cert, &policy, &clean_crl,
+                             nullptr, CRLPolicy::kCrlRequiredWithFallback,
+                             trust_store.get(), &used_fallback)
+                .code());
+  EXPECT_FALSE(used_fallback);
+
+  // 5. Missing both device CRL and fallback CRL -> fallback invalid error.
+  EXPECT_EQ(Error::Code::kFallbackCrlInvalid,
+            VerifyDeviceCert(certs, time, &target_cert, &policy, nullptr,
+                             nullptr, CRLPolicy::kCrlRequiredWithFallback,
+                             trust_store.get(), &used_fallback)
+                .code());
+  EXPECT_FALSE(used_fallback);
+
+  // 6. Clean fallback CRL + revoking device CRL -> revoked by device CRL.
+  EXPECT_EQ(Error::Code::kErrCertsRevoked,
+            VerifyDeviceCert(certs, time, &target_cert, &policy, &revoking_crl,
+                             &clean_crl, CRLPolicy::kCrlRequiredWithFallback,
+                             trust_store.get(), &used_fallback)
+                .code());
+  EXPECT_FALSE(used_fallback);
+
+  // 7. Missing fallback CRL + revoking device CRL -> revoked by device CRL.
+  EXPECT_EQ(Error::Code::kErrCertsRevoked,
+            VerifyDeviceCert(certs, time, &target_cert, &policy, &revoking_crl,
+                             nullptr, CRLPolicy::kCrlRequiredWithFallback,
+                             trust_store.get(), &used_fallback)
+                .code());
+  EXPECT_FALSE(used_fallback);
+
+  // 8. Expired fallback CRL + no device CRL -> rejected by fallback check.
+  EXPECT_EQ(Error::Code::kCertsRevokedByFallbackCrl,
+            VerifyDeviceCert(certs, time, &target_cert, &policy, nullptr,
+                             &expired_crl, CRLPolicy::kCrlRequiredWithFallback,
+                             trust_store.get(), &used_fallback)
+                .code());
+  EXPECT_FALSE(used_fallback);
+
+  // 9. Non-fallback policy ignores fallback CRL even if revoking.
+  EXPECT_EQ(Error::Code::kNone,
+            VerifyDeviceCert(certs, time, &target_cert, &policy, &clean_crl,
+                             &revoking_crl, CRLPolicy::kCrlRequired,
+                             trust_store.get(), &used_fallback)
+                .code());
+  EXPECT_FALSE(used_fallback);
 }
 
 }  // namespace

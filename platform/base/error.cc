@@ -274,6 +274,10 @@ std::ostream& operator<<(std::ostream& os, const Error::Code& code) {
       return os << "MessageTimeout";
     case Error::Code::kSessionInactivityTimeout:
       return os << "SessionInactivityTimeout";
+    case Error::Code::kFallbackCrlInvalid:
+      return os << "FallbackCrlInvalid";
+    case Error::Code::kCertsRevokedByFallbackCrl:
+      return os << "CertsRevokedByFallbackCrl";
     case Error::Code::kNone:
       break;
   }

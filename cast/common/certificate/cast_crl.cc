@@ -6,7 +6,12 @@
 
 #include <time.h>
 
+#include <chrono>
+#include <cstdint>
+#include <limits>
 #include <memory>
+#include <optional>
+#include <utility>
 
 #include "cast/common/certificate/date_time.h"
 #include "cast/common/public/parsed_certificate.h"
@@ -23,20 +28,41 @@ enum CrlVersion {
   kCrlVersion0 = 0,
 };
 
-// Verifies the CRL is signed by a trusted CRL authority at the time the CRL
-// was issued. Verifies the signature of `tbs_crl` is valid based on the
-// certificate and signature in `crl`. The validity of `tbs_crl` is verified
-// at `time`. The validity period of the CRL is adjusted to be the earliest
-// of the issuer certificate chain's expiration and the CRL's expiration and
-// the result is stored in `overall_not_after`.
+// When verifying a fallback Cast CRL, ignore its embedded validity range and
+// treat it as valid from `build_time` for 20 weeks.
+constexpr std::chrono::seconds kFallbackCrlValidity = std::chrono::weeks{20};
+
+bool TryDateTimeFromSeconds(uint64_t seconds, DateTime* out) {
+  if (seconds > static_cast<uint64_t>(std::numeric_limits<time_t>::max())) {
+    return false;
+  }
+  return DateTimeFromSeconds(seconds, out);
+}
+
+// Verifies the CRL is signed by a trusted CRL authority at
+// `issuer_verification_time`, and verifies the signature of `tbs_crl` and its
+// validity at `verification_time`. The validity period of the CRL is adjusted
+// to be the earliest of the issuer certificate chain's expiration and the CRL's
+// expiration (unless `is_fallback_crl` is true) and stored in
+// `overall_not_after`.
 bool VerifyCRL(const proto::Crl& crl,
                const proto::TbsCrl& tbs_crl,
-               const DateTime& time,
+               const DateTime& verification_time,
+               const DateTime& issuer_verification_time,
                TrustStore* trust_store,
+               bool is_fallback_crl,
                DateTime* overall_not_after) {
+  if (crl.signer_cert().empty() || crl.signature().empty()) {
+    OSP_DLOG_WARN << "CRL missing signer certificate or signature.";
+    return false;
+  }
+
   ErrorOr<TrustStore::CertificatePathResult> maybe_result_path =
-      trust_store->FindCertificatePath({crl.signer_cert()}, time);
+      trust_store->FindCertificatePath({crl.signer_cert()},
+                                       issuer_verification_time);
   if (!maybe_result_path) {
+    OSP_DLOG_WARN << "CRL issuer certificate verification failed: "
+                  << maybe_result_path.error();
     return false;
   }
   auto& result_path = maybe_result_path.value();
@@ -45,33 +71,39 @@ bool VerifyCRL(const proto::Crl& crl,
   if (!target_cert->VerifySignedData(DigestAlgorithm::kSha256,
                                      ByteViewFromString(crl.tbs_crl()),
                                      ByteViewFromString(crl.signature()))) {
+    OSP_DLOG_WARN << "CRL signature verification failed.";
     return false;
   }
 
   // Verify the CRL is still valid.
   DateTime not_before;
-  if (!DateTimeFromSeconds(tbs_crl.not_before_seconds(), &not_before)) {
-    return false;
-  }
   DateTime not_after;
-  if (!DateTimeFromSeconds(tbs_crl.not_after_seconds(), &not_after)) {
+  if (!TryDateTimeFromSeconds(tbs_crl.not_before_seconds(), &not_before) ||
+      !TryDateTimeFromSeconds(tbs_crl.not_after_seconds(), &not_after)) {
+    OSP_DLOG_WARN << "CRL validity timestamps are invalid or out of range.";
     return false;
   }
-  if ((time < not_before) || (not_after < time)) {
+  if ((verification_time < not_before) || (not_after < verification_time)) {
+    OSP_DLOG_WARN << "CRL is not time-valid.";
     return false;
   }
 
   // Set CRL expiry to the earliest of the cert chain expiry and CRL expiry
-  // (excluding trust anchor).  No intermediates are provided above, so this
-  // just amounts to `signer_cert` vs. `not_after_seconds`.
+  // (excluding trust anchor). No intermediates are provided above, so this
+  // just amounts to `signer_cert` vs. `not_after_seconds`. Fallback CRLs
+  // ignore the issuer certificate's expiry window.
   *overall_not_after = not_after;
-  ErrorOr<DateTime> maybe_not_after = target_cert->GetNotAfterTime();
-  if (!maybe_not_after) {
-    return false;
-  }
-  DateTime& cert_not_after = maybe_not_after.value();
-  if (cert_not_after < *overall_not_after) {
-    *overall_not_after = cert_not_after;
+  if (!is_fallback_crl) {
+    ErrorOr<DateTime> maybe_not_after = target_cert->GetNotAfterTime();
+    if (!maybe_not_after) {
+      OSP_DLOG_WARN << "Failed to read CRL signer certificate notAfter: "
+                    << maybe_not_after.error();
+      return false;
+    }
+    DateTime& cert_not_after = maybe_not_after.value();
+    if (cert_not_after < *overall_not_after) {
+      *overall_not_after = cert_not_after;
+    }
   }
 
   // Perform sanity check on serial numbers.
@@ -79,11 +111,73 @@ bool VerifyCRL(const proto::Crl& crl,
     uint64_t first_serial_number = range.first_serial_number();
     uint64_t last_serial_number = range.last_serial_number();
     if (last_serial_number < first_serial_number) {
+      OSP_DLOG_WARN << "CRL has malformed serial number range.";
       return false;
     }
   }
 
   return true;
+}
+
+std::unique_ptr<CastCRL> ParseAndVerifyCRLInternal(
+    const std::string& crl_proto,
+    const DateTime& verification_time,
+    const DateTime& issuer_verification_time,
+    TrustStore* trust_store,
+    const std::optional<DateTime>& fallback_build_time) {
+  OSP_CHECK(trust_store);
+
+  const bool is_fallback_crl = fallback_build_time.has_value();
+  std::optional<std::pair<uint64_t, uint64_t>> fallback_validity;
+  if (fallback_build_time.has_value()) {
+    const std::optional<std::chrono::sys_seconds> build_seconds =
+        DateTimeToSysSeconds(*fallback_build_time);
+    if (!build_seconds || build_seconds->time_since_epoch().count() < 0) {
+      OSP_DLOG_WARN << "Fallback CRL build time is invalid or pre-epoch.";
+      return nullptr;
+    }
+    const uint64_t not_before_seconds =
+        static_cast<uint64_t>(build_seconds->time_since_epoch().count());
+    constexpr uint64_t kFallbackCrlValiditySeconds =
+        static_cast<uint64_t>(kFallbackCrlValidity.count());
+    if (not_before_seconds >
+        static_cast<uint64_t>(std::numeric_limits<time_t>::max()) -
+            kFallbackCrlValiditySeconds) {
+      OSP_DLOG_WARN << "Fallback CRL validity window overflows time_t.";
+      return nullptr;
+    }
+    fallback_validity = std::make_pair(
+        not_before_seconds, not_before_seconds + kFallbackCrlValiditySeconds);
+  }
+
+  proto::CrlBundle crl_bundle;
+  if (!crl_bundle.ParseFromString(crl_proto)) {
+    return nullptr;
+  }
+  for (const auto& crl : crl_bundle.crls()) {
+    proto::TbsCrl tbs_crl;
+    if (!tbs_crl.ParseFromString(crl.tbs_crl())) {
+      OSP_LOG_WARN << "Binary TBS CRL could not be parsed.";
+      continue;
+    }
+    if (tbs_crl.version() != kCrlVersion0) {
+      OSP_LOG_WARN << "Binary TBS CRL has unknown version: "
+                   << tbs_crl.version();
+      continue;
+    }
+    if (fallback_validity.has_value()) {
+      tbs_crl.set_not_before_seconds(fallback_validity->first);
+      tbs_crl.set_not_after_seconds(fallback_validity->second);
+    }
+    DateTime overall_not_after;
+    if (!VerifyCRL(crl, tbs_crl, verification_time, issuer_verification_time,
+                   trust_store, is_fallback_crl, &overall_not_after)) {
+      return nullptr;
+    }
+    // TODO(btolsch): Why is this 'return first successful CRL'?
+    return std::make_unique<CastCRL>(tbs_crl, overall_not_after);
+  }
+  return nullptr;
 }
 
 }  // namespace
@@ -174,29 +268,19 @@ bool CastCRL::CheckRevocation(
 std::unique_ptr<CastCRL> ParseAndVerifyCRL(const std::string& crl_proto,
                                            const DateTime& time,
                                            TrustStore* trust_store) {
-  proto::CrlBundle crl_bundle;
-  if (!crl_bundle.ParseFromString(crl_proto)) {
-    return nullptr;
-  }
-  for (const auto& crl : crl_bundle.crls()) {
-    proto::TbsCrl tbs_crl;
-    if (!tbs_crl.ParseFromString(crl.tbs_crl())) {
-      OSP_LOG_WARN << "Binary TBS CRL could not be parsed.";
-      continue;
-    }
-    if (tbs_crl.version() != kCrlVersion0) {
-      OSP_LOG_WARN << "Binary TBS CRL has unknown version: "
-                   << tbs_crl.version();
-      continue;
-    }
-    DateTime overall_not_after;
-    if (!VerifyCRL(crl, tbs_crl, time, trust_store, &overall_not_after)) {
-      return nullptr;
-    }
-    // TODO(btolsch): Why is this 'return first successful CRL'?
-    return std::make_unique<CastCRL>(tbs_crl, overall_not_after);
-  }
-  return nullptr;
+  return ParseAndVerifyCRLInternal(crl_proto, time, time, trust_store,
+                                   std::nullopt);
+}
+
+std::unique_ptr<CastCRL> ParseAndVerifyFallbackCRL(
+    const std::string& crl_proto,
+    const DateTime& verification_time,
+    const DateTime& build_time,
+    const DateTime& issuer_verification_time,
+    TrustStore* trust_store) {
+  return ParseAndVerifyCRLInternal(crl_proto, verification_time,
+                                   issuer_verification_time, trust_store,
+                                   build_time);
 }
 
 }  // namespace openscreen::cast

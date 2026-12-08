@@ -209,6 +209,12 @@ class Error {
     // No valid RTP or RTCP packets were received from the remote peer before
     // the session inactivity timeout elapsed.
     kSessionInactivityTimeout = 111,
+
+    // The fallback CRL is missing or expired.
+    kFallbackCrlInvalid = 112,
+
+    // One of the certificates in the chain is revoked by the fallback CRL.
+    kCertsRevokedByFallbackCrl = 113,
   };
 
   Error();

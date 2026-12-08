@@ -4,10 +4,15 @@
 
 #include "cast/common/certificate/cast_crl.h"
 
+#include <chrono>
+#include <optional>
+#include <vector>
+
 #include "cast/common/certificate/cast_cert_validator.h"
 #include "cast/common/certificate/date_time.h"
 #include "cast/common/certificate/proto/test_suite.pb.h"
 #include "cast/common/certificate/testing/test_helpers.h"
+#include "cast/common/public/parsed_certificate.h"
 #include "cast/common/public/trust_store.h"
 #include "gtest/gtest.h"
 #include "platform/test/paths.h"
@@ -205,6 +210,193 @@ void RunTestSuite(const std::string& test_suite_file_name) {
 
 TEST(CastCertificateTest, TestSuite1) {
   RunTestSuite(GetSpecificTestDataPath() + "testsuite/testsuite1.pb");
+}
+
+TEST(CastCertificateTest, ParseAndVerifyFallbackCrlWindow) {
+  std::string testsuite_raw = ReadEntireFileToString(GetSpecificTestDataPath() +
+                                                     "testsuite/testsuite1.pb");
+  ASSERT_FALSE(testsuite_raw.empty());
+  proto::DeviceCertTestSuite test_suite;
+  ASSERT_TRUE(test_suite.ParseFromString(testsuite_raw));
+
+  const proto::DeviceCertTest* sample = nullptr;
+  for (const auto& test_case : test_suite.tests()) {
+    if (test_case.expected_result() == proto::SUCCESS &&
+        !test_case.crl_bundle().empty()) {
+      sample = &test_case;
+      break;
+    }
+  }
+  ASSERT_NE(sample, nullptr);
+
+  std::unique_ptr<TrustStore> crl_trust_store =
+      sample->use_test_trust_anchors()
+          ? TrustStore::CreateInstanceFromPemFile(
+                GetSpecificTestDataPath() +
+                "certificates/cast_crl_test_root_ca.pem")
+          : CastCRLTrustStore::Create();
+
+  uint64_t issuer_seconds = sample->crl_verification_time_seconds();
+  if (issuer_seconds == 0) {
+    issuer_seconds = sample->cert_verification_time_seconds();
+  }
+  DateTime issuer_time = {};
+  ASSERT_TRUE(DateTimeFromSeconds(issuer_seconds, &issuer_time));
+
+  // Anchor fallback validity to a future build date well past the original
+  // CRL and signer certificate expiration.
+  DateTime build_time = {};
+  build_time.year = 2030;
+  build_time.month = 1;
+  build_time.day = 1;
+
+  DateTime within_20_weeks = {};
+  within_20_weeks.year = 2030;
+  within_20_weeks.month = 3;
+  within_20_weeks.day = 1;
+
+  DateTime before_build = {};
+  before_build.year = 2029;
+  before_build.month = 12;
+  before_build.day = 31;
+
+  DateTime past_20_weeks = {};
+  past_20_weeks.year = 2030;
+  past_20_weeks.month = 6;
+  past_20_weeks.day = 1;
+
+  std::unique_ptr<CastCRL> fallback_crl =
+      ParseAndVerifyFallbackCRL(sample->crl_bundle(), within_20_weeks,
+                                build_time, issuer_time, crl_trust_store.get());
+  ASSERT_NE(fallback_crl, nullptr);
+
+  // Regular ParseAndVerifyCRL must fail at 2030-03-01 (expired).
+  EXPECT_EQ(ParseAndVerifyCRL(sample->crl_bundle(), within_20_weeks,
+                              crl_trust_store.get()),
+            nullptr);
+
+  // Exact inclusive lower boundary succeeds; 1 second before fails.
+  EXPECT_NE(
+      ParseAndVerifyFallbackCRL(sample->crl_bundle(), build_time, build_time,
+                                issuer_time, crl_trust_store.get()),
+      nullptr);
+  DateTime one_second_before_build = {2029, 12, 31, 23, 59, 59};
+  EXPECT_EQ(
+      ParseAndVerifyFallbackCRL(sample->crl_bundle(), one_second_before_build,
+                                build_time, issuer_time, crl_trust_store.get()),
+      nullptr);
+
+  // Exact inclusive upper boundary (build_time + 20 weeks) succeeds; 1 second
+  // past fails.
+  const std::optional<std::chrono::sys_seconds> build_sys =
+      DateTimeToSysSeconds(build_time);
+  ASSERT_TRUE(build_sys.has_value());
+  const uint64_t exact_end_seconds =
+      static_cast<uint64_t>(build_sys->time_since_epoch().count()) +
+      std::chrono::seconds(std::chrono::weeks{20}).count();
+  DateTime exact_end = {};
+  ASSERT_TRUE(DateTimeFromSeconds(exact_end_seconds, &exact_end));
+  EXPECT_NE(
+      ParseAndVerifyFallbackCRL(sample->crl_bundle(), exact_end, build_time,
+                                issuer_time, crl_trust_store.get()),
+      nullptr);
+
+  DateTime one_second_past_end = {};
+  ASSERT_TRUE(DateTimeFromSeconds(exact_end_seconds + 1, &one_second_past_end));
+  EXPECT_EQ(
+      ParseAndVerifyFallbackCRL(sample->crl_bundle(), one_second_past_end,
+                                build_time, issuer_time, crl_trust_store.get()),
+      nullptr);
+
+  // Fallback CRL must fail before build_time and after build_time + 20 weeks.
+  EXPECT_EQ(
+      ParseAndVerifyFallbackCRL(sample->crl_bundle(), before_build, build_time,
+                                issuer_time, crl_trust_store.get()),
+      nullptr);
+  EXPECT_EQ(
+      ParseAndVerifyFallbackCRL(sample->crl_bundle(), past_20_weeks, build_time,
+                                issuer_time, crl_trust_store.get()),
+      nullptr);
+
+  // Wrong/expired issuer verification time must fail.
+  DateTime expired_issuer_time = {2099, 1, 1, 0, 0, 0};
+  EXPECT_EQ(ParseAndVerifyFallbackCRL(sample->crl_bundle(), within_20_weeks,
+                                      build_time, expired_issuer_time,
+                                      crl_trust_store.get()),
+            nullptr);
+
+  // Invalid or out-of-range build_time inputs must fail cleanly without
+  // crashing.
+  for (const DateTime& invalid_build_time :
+       {DateTime{}, DateTime{1969, 12, 31, 23, 59, 59},
+        DateTime{2030, 13, 1, 0, 0, 0}, DateTime{65535, 1, 1, 0, 0, 0}}) {
+    EXPECT_EQ(ParseAndVerifyFallbackCRL(sample->crl_bundle(), within_20_weeks,
+                                        invalid_build_time, issuer_time,
+                                        crl_trust_store.get()),
+              nullptr);
+  }
+}
+
+TEST(CastCertificateTest, ParseAndVerifyFallbackCrlEnforcesRevocation) {
+  std::string testsuite_raw = ReadEntireFileToString(GetSpecificTestDataPath() +
+                                                     "testsuite/testsuite1.pb");
+  ASSERT_FALSE(testsuite_raw.empty());
+  proto::DeviceCertTestSuite test_suite;
+  ASSERT_TRUE(test_suite.ParseFromString(testsuite_raw));
+
+  const proto::DeviceCertTest* sample = nullptr;
+  for (const auto& test_case : test_suite.tests()) {
+    if (test_case.expected_result() == proto::REVOCATION_CHECK_FAILED &&
+        !test_case.crl_bundle().empty()) {
+      sample = &test_case;
+      break;
+    }
+  }
+  ASSERT_NE(sample, nullptr);
+
+  std::unique_ptr<TrustStore> crl_trust_store =
+      sample->use_test_trust_anchors()
+          ? TrustStore::CreateInstanceFromPemFile(
+                GetSpecificTestDataPath() +
+                "certificates/cast_crl_test_root_ca.pem")
+          : CastCRLTrustStore::Create();
+  std::unique_ptr<TrustStore> cast_trust_store =
+      sample->use_test_trust_anchors()
+          ? TrustStore::CreateInstanceFromPemFile(
+                GetSpecificTestDataPath() +
+                "certificates/cast_test_root_ca.pem")
+          : CastTrustStore::Create();
+
+  DateTime cert_time = {};
+  ASSERT_TRUE(DateTimeFromSeconds(sample->cert_verification_time_seconds(),
+                                  &cert_time));
+  uint64_t issuer_seconds = sample->crl_verification_time_seconds();
+  if (issuer_seconds == 0) {
+    issuer_seconds = sample->cert_verification_time_seconds();
+  }
+  DateTime issuer_time = {};
+  ASSERT_TRUE(DateTimeFromSeconds(issuer_seconds, &issuer_time));
+
+  std::vector<std::string> der_cert_path;
+  for (const auto& cert : sample->der_cert_path()) {
+    der_cert_path.push_back(cert);
+  }
+  ErrorOr<TrustStore::CertificatePathResult> maybe_path =
+      cast_trust_store->FindCertificatePath(der_cert_path, cert_time);
+  ASSERT_TRUE(maybe_path);
+  std::vector<const ParsedCertificate*> raw_path;
+  raw_path.reserve(maybe_path.value().size());
+  for (const auto& cert : maybe_path.value()) {
+    raw_path.push_back(cert.get());
+  }
+
+  DateTime build_time = {2030, 1, 1, 0, 0, 0};
+  DateTime within_20_weeks = {2030, 3, 1, 0, 0, 0};
+  std::unique_ptr<CastCRL> fallback_crl =
+      ParseAndVerifyFallbackCRL(sample->crl_bundle(), within_20_weeks,
+                                build_time, issuer_time, crl_trust_store.get());
+  ASSERT_NE(fallback_crl, nullptr);
+  EXPECT_FALSE(fallback_crl->CheckRevocation(raw_path, within_20_weeks));
 }
 
 }  // namespace

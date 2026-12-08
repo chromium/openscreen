@@ -16,6 +16,7 @@
 #include <utility>
 
 #include "cast/common/certificate/cast_crl.h"
+#include "cast/common/certificate/date_time.h"
 #include "cast/common/public/parsed_certificate.h"
 #include "cast/common/public/trust_store.h"
 #include "platform/base/byte_span.h"
@@ -30,30 +31,6 @@ static constexpr uint8_t kAudioOnlyPolicyBytes[] = {
     0x2B, 0x06, 0x01, 0x04, 0x01, 0xD6, 0x79, 0x02, 0x05, 0x02};
 static constexpr ByteView kAudioOnlyPolicyOid{&kAudioOnlyPolicyBytes[0],
                                               sizeof(kAudioOnlyPolicyBytes)};
-
-// RFC 5280 GeneralizedTime years are four decimal digits (0000..9999), which
-// also fits safely inside std::chrono::year and DateTime::year (uint16_t).
-constexpr uint16_t kMaxValidYear = 9999;
-
-std::optional<std::chrono::sys_seconds> DateTimeToSysSeconds(
-    const DateTime& date_time) {
-  if (date_time.year > kMaxValidYear || date_time.hour > 23 ||
-      date_time.minute > 59 || date_time.second > 60) {
-    return std::nullopt;
-  }
-  const std::chrono::year_month_day ymd{
-      std::chrono::year{static_cast<int>(date_time.year)},
-      std::chrono::month{static_cast<unsigned>(date_time.month)},
-      std::chrono::day{static_cast<unsigned>(date_time.day)}};
-  if (!ymd.ok()) {
-    return std::nullopt;
-  }
-  // RFC 5280 permits leap second 60 in UTCTime/GeneralizedTime; clamp to 59
-  // because std::chrono::sys_seconds (POSIX time) has no leap seconds.
-  const uint8_t second = date_time.second == 60 ? 59 : date_time.second;
-  return std::chrono::sys_days{ymd} + std::chrono::hours{date_time.hour} +
-         std::chrono::minutes{date_time.minute} + std::chrono::seconds{second};
-}
 
 std::optional<DateTime> SysSecondsToDateTime(
     std::chrono::sys_seconds time_point) {
@@ -196,6 +173,24 @@ Error VerifyDeviceCert(const std::vector<std::string>& der_certs,
                        const CastCRL* crl,
                        CRLPolicy crl_policy,
                        TrustStore* trust_store) {
+  return VerifyDeviceCert(der_certs, time, target_cert, policy, crl,
+                          /*fallback_crl=*/nullptr, crl_policy, trust_store,
+                          /*used_fallback_crl=*/nullptr);
+}
+
+Error VerifyDeviceCert(const std::vector<std::string>& der_certs,
+                       const DateTime& time,
+                       std::unique_ptr<ParsedCertificate>* target_cert,
+                       CastDeviceCertPolicy* policy,
+                       const CastCRL* crl,
+                       const CastCRL* fallback_crl,
+                       CRLPolicy crl_policy,
+                       TrustStore* trust_store,
+                       bool* used_fallback_crl) {
+  if (used_fallback_crl) {
+    *used_fallback_crl = false;
+  }
+
   // Fail early if CRL is required but not provided.
   if (!crl && crl_policy == CRLPolicy::kCrlRequired) {
     return Error::Code::kErrCrlInvalid;
@@ -226,6 +221,20 @@ Error VerifyDeviceCert(const std::vector<std::string>& der_certs,
   raw_path.reserve(result_path.size());
   for (auto& cert : result_path) {
     raw_path.push_back(cert.get());
+  }
+
+  if (crl_policy == CRLPolicy::kCrlRequiredWithFallback) {
+    if (fallback_crl) {
+      if (!fallback_crl->CheckRevocation(raw_path, time)) {
+        return Error::Code::kCertsRevokedByFallbackCrl;
+      }
+    } else if (!crl) {
+      return Error::Code::kFallbackCrlInvalid;
+    }
+
+    if (!crl && used_fallback_crl) {
+      *used_fallback_crl = true;
+    }
   }
 
   if (crl && !crl->CheckRevocation(raw_path, time)) {
