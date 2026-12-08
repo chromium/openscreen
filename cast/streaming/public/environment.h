@@ -132,7 +132,7 @@ class Environment : public UdpSocket::Client {
   int GetMaxPacketSize() const;
 
   // Sets the DSCP value for the underlying UDP socket.
-  void SetDscp(UdpSocket::DscpMode mode);
+  virtual void SetDscp(UdpSocket::DscpMode mode);
 
   // Sets the receive and send buffer sizes for the underlying UDP socket.
   // These should typically be called during session initialization before

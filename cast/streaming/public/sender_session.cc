@@ -276,36 +276,22 @@ RemotingCapabilities ToCapabilities(const ReceiverCapability& capability) {
   return out;
 }
 
-void MaybeSetDscp(const Offer& offer, const Answer& answer, Environment& env) {
+// Returns true if the receiver confirmed DSCP support for every selected
+// stream.
+bool ReceiverSupportsDscp(const Answer& answer) {
   if (answer.send_indexes.empty() || answer.receiver_rtcp_dscp.empty()) {
-    return;
+    return false;
   }
 
   // DSCP support is all or nothing, which is both recommended by the RFC
   // spec and also a practical result of sharing one UDP socket for audio
-  // and video streams. Thus, only enable it if the receiver wanted it on
-  // all selected streams.
+  // and video streams. Thus, only treat it as supported if the receiver wanted
+  // it on all selected streams.
   std::vector<int> sorted_indexes = answer.send_indexes;
   std::vector<int> sorted_dscp_indexes = answer.receiver_rtcp_dscp;
   std::ranges::sort(sorted_indexes);
   std::ranges::sort(sorted_dscp_indexes);
-  if (sorted_indexes != sorted_dscp_indexes) {
-    return;
-  }
-
-  // To be spec compliant, the DSCP value is nested on each stream. However,
-  // we either use one DSCP value for every stream, or none at all. If dynamic
-  // DSCP values end up being supported, we may need to look up the original
-  // stream here.
-  std::optional<int> suggested_dscp;
-  if (!offer.audio_streams.empty()) {
-    suggested_dscp = offer.audio_streams.front().stream.receiver_rtcp_dscp;
-  } else if (!offer.video_streams.empty()) {
-    suggested_dscp = offer.video_streams.front().stream.receiver_rtcp_dscp;
-  }
-  if (suggested_dscp) {
-    env.SetDscp(static_cast<UdpSocket::DscpMode>(suggested_dscp.value()));
-  }
+  return sorted_indexes == sorted_dscp_indexes;
 }
 
 }  // namespace
@@ -674,12 +660,15 @@ SenderSession::ConfiguredSenders SenderSession::SelectSenders(
   OSP_LOG_INFO << "Streaming to " << config_.environment->remote_endpoint()
                << "...";
 
-  // If DSCP was successfully negotiated, enable it.
-  if (config_.enable_dscp) {
-    MaybeSetDscp(current_negotiation_->offer, answer, *config_.environment);
-  }
-
   ConfiguredSenders senders;
+  if (config_.enable_dscp) {
+    senders.receiver_supports_dscp = ReceiverSupportsDscp(answer);
+    if (senders.receiver_supports_dscp ||
+        config_.dscp_marking == DscpMarking::kAlways) {
+      config_.environment->SetDscp(kDscpMode);
+      senders.dscp_mode = kDscpMode;
+    }
+  }
   for (size_t i = 0; i < answer.send_indexes.size(); ++i) {
     const Ssrc receiver_ssrc = answer.ssrcs[i];
     const size_t send_index = static_cast<size_t>(answer.send_indexes[i]);

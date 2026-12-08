@@ -29,16 +29,23 @@ for streaming.
 
 ## How to Enable DSCP
 
-DSCP is disabled by default. To enable it, set the `enable_dscp` flag to `true`
-in the session configuration for both the sender and the receiver.
+DSCP is disabled by default. To enable it, set `enable_dscp` to `true` in the
+session configuration.
 
 - **Sender:** Set `enable_dscp` in `SenderSession::Configuration`.
 - **Receiver:** Set `enable_dscp` in `ReceiverConstraints`.
 
-If both the sender and receiver have DSCP enabled, the sender session will
-set the spec-recommended DSCP value in the OFFER message, and then both
-the sender and receiver should set the DSCP value on their respective
-UdpSockets.
+When `enable_dscp` is enabled on the sender, it includes `receiverRtcpDscp` in
+the `OFFER`. By default (`SenderSession::DscpMarking::kRequireReceiverSupport`),
+the sender only sets DSCP on its own socket if the receiver confirms every
+selected stream in `receiverRtcpDscp` in its `ANSWER`.
+
+Because `receiverRtcpDscp` only describes the receiver's RTCP packets and most
+receivers do not set it, a sender can set
+`dscp_marking = SenderSession::DscpMarking::kAlways` to mark its own RTP packets
+as soon as the `ANSWER` arrives, even if the receiver did not confirm DSCP.
+`SenderSession::ConfiguredSenders` reports `receiver_supports_dscp` and the
+applied `dscp_mode` so embedders can observe what was negotiated and marked.
 
 ## Setting DSCP Values
 

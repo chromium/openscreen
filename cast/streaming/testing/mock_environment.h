@@ -37,6 +37,10 @@ class MockEnvironment : public Environment {
   // implementation under test.
   MOCK_METHOD(void, SetReceiveBufferSize, (size_t), (override));
   MOCK_METHOD(void, SetSendBufferSize, (size_t), (override));
+
+  // Used for intercepting DSCP configuration from the implementation under
+  // test.
+  MOCK_METHOD(void, SetDscp, (UdpSocket::DscpMode), (override));
 };
 
 }  // namespace openscreen::cast

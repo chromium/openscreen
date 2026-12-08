@@ -29,6 +29,7 @@
 #include "cast/streaming/public/statistics.h"
 #include "cast/streaming/remoting_capabilities.h"
 #include "cast/streaming/sender_packet_router.h"
+#include "platform/api/udp_socket.h"
 #include "platform/api/web_transport.h"
 #include "platform/base/ip_address.h"
 #include "util/alarm.h"
@@ -58,6 +59,26 @@ class SenderSession final : private DataSessionBase::Delegate {
 
     std::unique_ptr<Sender> video_sender;
     VideoCaptureConfig video_config;
+
+    // True if the receiver confirmed DSCP support for every selected stream
+    // in its ANSWER.
+    bool receiver_supports_dscp = false;
+
+    // The DSCP value set on the sender's socket, or nullopt if the sender is
+    // not marking its packets.
+    std::optional<UdpSocket::DscpMode> dscp_mode;
+  };
+
+  // Controls when the sender marks its own packets once DSCP has been offered.
+  enum class DscpMarking {
+    // Only mark if the receiver confirms DSCP support for every selected
+    // stream in its ANSWER.
+    kRequireReceiverSupport,
+
+    // Always mark once the ANSWER arrives. The receiver's `receiverRtcpDscp`
+    // field only describes its own RTCP packets, so the sender does not need
+    // it to mark RTP packets.
+    kAlways,
   };
 
   // The consumer should provide a client for handling negotiation events.
@@ -172,6 +193,10 @@ class SenderSession final : private DataSessionBase::Delegate {
     // environments. This feature is off by default to allow embedders to opt
     // in and experiment as desired.
     bool enable_dscp = false;
+
+    // When the sender marks its own packets. Only used if `enable_dscp` is
+    // true.
+    DscpMarking dscp_marking = DscpMarking::kRequireReceiverSupport;
 
     // Optional override for the UDP socket receive buffer size.
     // If set to > 0, sets SO_RCVBUF on the socket.

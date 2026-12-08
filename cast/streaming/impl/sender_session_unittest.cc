@@ -369,10 +369,36 @@ class SenderSessionTest : public ::testing::Test {
     session_ = std::make_unique<SenderSession>(std::move(config));
   }
 
+  enum class ReceiverDscp {
+    // Omit `receiverRtcpDscp` from the ANSWER (receiver does not confirm DSCP).
+    kNone,
+    // Include `receiverRtcpDscp` only for the audio stream (partial support).
+    kSubset,
+    // Include `receiverRtcpDscp` for every selected stream (audio and video).
+    kAll,
+  };
+
+  void RecreateSessionWithDscp(bool enable_dscp,
+                               SenderSession::DscpMarking dscp_marking) {
+    SenderSession::Configuration config{IPAddress::kV4LoopbackAddress(),
+                                        client_,
+                                        environment_.get(),
+                                        message_port_.get(),
+                                        "sender-12345",
+                                        "receiver-12345",
+                                        /* use_android_rtp_hack */ true,
+                                        enable_dscp};
+    config.dscp_marking = dscp_marking;
+    session_.reset();
+    session_ = std::make_unique<SenderSession>(std::move(config));
+  }
+
   // Answers require specific fields from the original offer to be valid. The
   // answer responds to the most recently sent OFFER.
-  std::string ConstructAnswerFromOffer(CastMode mode,
-                                       bool with_data_transport = false) {
+  std::string ConstructAnswerFromOffer(
+      CastMode mode,
+      bool with_data_transport = false,
+      ReceiverDscp receiver_dscp = ReceiverDscp::kNone) {
     const auto& messages = message_port_->posted_messages();
     if (messages.empty()) {
       return {};
@@ -410,7 +436,7 @@ class SenderSessionTest : public ::testing::Test {
           "castMode": "{}",
           "udpPort": 1234,
           "sendIndexes": [{}, {}],
-          "ssrcs": [{}, {}]{}
+          "ssrcs": [{}, {}]{}{}
         }}
   }})";
     static constexpr char kDataTransport[] = R"(,
@@ -420,10 +446,24 @@ class SenderSessionTest : public ::testing::Test {
             "certificateFingerprint":
                 "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXoxMjM0NTY="
           })";
+    std::string receiver_dscp_field;
+    switch (receiver_dscp) {
+      case ReceiverDscp::kNone:
+        break;
+      case ReceiverDscp::kSubset:
+        receiver_dscp_field =
+            std::format(R"(, "receiverRtcpDscp": [{}])", audio_index);
+        break;
+      case ReceiverDscp::kAll:
+        receiver_dscp_field = std::format(R"(, "receiverRtcpDscp": [{}, {}])",
+                                          audio_index, video_index);
+        break;
+    }
     return std::format(kAnswerTemplate, offer["seqNum"].asInt(),
                        mode == CastMode::kMirroring ? "mirroring" : "remoting",
                        audio_index, video_index, audio_ssrc + 1, video_ssrc + 1,
-                       with_data_transport ? kDataTransport : "");
+                       with_data_transport ? kDataTransport : "",
+                       receiver_dscp_field);
   }
 
   // Negotiates mirroring and answers with a data transport, expecting the
@@ -1083,6 +1123,152 @@ TEST_F(SenderSessionTest, SendsAudioOnlyOfferWithAf41Dscp) {
   // Audio-only sessions also use AF41 rather than EF.
   EXPECT_EQ(static_cast<int>(UdpSocket::DscpMode::kAF41),
             streams[0]["receiverRtcpDscp"].asInt());
+}
+
+TEST_F(SenderSessionTest, DoesNotMarkWithoutReceiverSupportByDefault) {
+  NegotiateMirroringWithValidConfigs();
+
+  EXPECT_CALL(*environment_, SetDscp(_)).Times(0);
+  SenderSession::ConfiguredSenders senders;
+  EXPECT_CALL(client_, OnNegotiated(session_.get(), _, _))
+      .WillOnce([&senders](const SenderSession*,
+                           SenderSession::ConfiguredSenders arg,
+                           capture_recommendations::Recommendations) {
+        senders = std::move(arg);
+      });
+  message_port_->ReceiveMessage(ConstructAnswerFromOffer(CastMode::kMirroring));
+
+  EXPECT_FALSE(senders.receiver_supports_dscp);
+  EXPECT_FALSE(senders.dscp_mode.has_value());
+}
+
+TEST_F(SenderSessionTest, DoesNotMarkWhenReceiverConfirmsOnlySubsetByDefault) {
+  NegotiateMirroringWithValidConfigs();
+
+  EXPECT_CALL(*environment_, SetDscp(_)).Times(0);
+  SenderSession::ConfiguredSenders senders;
+  EXPECT_CALL(client_, OnNegotiated(session_.get(), _, _))
+      .WillOnce([&senders](const SenderSession*,
+                           SenderSession::ConfiguredSenders arg,
+                           capture_recommendations::Recommendations) {
+        senders = std::move(arg);
+      });
+  message_port_->ReceiveMessage(ConstructAnswerFromOffer(
+      CastMode::kMirroring, false, ReceiverDscp::kSubset));
+
+  EXPECT_FALSE(senders.receiver_supports_dscp);
+  EXPECT_FALSE(senders.dscp_mode.has_value());
+}
+
+TEST_F(SenderSessionTest, MarksWhenReceiverSupportsDscp) {
+  NegotiateMirroringWithValidConfigs();
+
+  EXPECT_CALL(*environment_, SetDscp(UdpSocket::DscpMode::kAF41));
+  SenderSession::ConfiguredSenders senders;
+  EXPECT_CALL(client_, OnNegotiated(session_.get(), _, _))
+      .WillOnce([&senders](const SenderSession*,
+                           SenderSession::ConfiguredSenders arg,
+                           capture_recommendations::Recommendations) {
+        senders = std::move(arg);
+      });
+  message_port_->ReceiveMessage(ConstructAnswerFromOffer(
+      CastMode::kMirroring, false, ReceiverDscp::kAll));
+
+  EXPECT_TRUE(senders.receiver_supports_dscp);
+  EXPECT_EQ(senders.dscp_mode, UdpSocket::DscpMode::kAF41);
+}
+
+TEST_F(SenderSessionTest, AlwaysMarksWithoutReceiverSupportWhenConfigured) {
+  RecreateSessionWithDscp(true, SenderSession::DscpMarking::kAlways);
+  NegotiateMirroringWithValidConfigs();
+
+  EXPECT_CALL(*environment_, SetDscp(UdpSocket::DscpMode::kAF41));
+  SenderSession::ConfiguredSenders senders;
+  EXPECT_CALL(client_, OnNegotiated(session_.get(), _, _))
+      .WillOnce([&senders](const SenderSession*,
+                           SenderSession::ConfiguredSenders arg,
+                           capture_recommendations::Recommendations) {
+        senders = std::move(arg);
+      });
+  message_port_->ReceiveMessage(ConstructAnswerFromOffer(CastMode::kMirroring));
+
+  EXPECT_FALSE(senders.receiver_supports_dscp);
+  EXPECT_EQ(senders.dscp_mode, UdpSocket::DscpMode::kAF41);
+}
+
+TEST_F(SenderSessionTest, AlwaysMarksWhenReceiverConfirmsOnlySubset) {
+  RecreateSessionWithDscp(true, SenderSession::DscpMarking::kAlways);
+  NegotiateMirroringWithValidConfigs();
+
+  EXPECT_CALL(*environment_, SetDscp(UdpSocket::DscpMode::kAF41));
+  SenderSession::ConfiguredSenders senders;
+  EXPECT_CALL(client_, OnNegotiated(session_.get(), _, _))
+      .WillOnce([&senders](const SenderSession*,
+                           SenderSession::ConfiguredSenders arg,
+                           capture_recommendations::Recommendations) {
+        senders = std::move(arg);
+      });
+  message_port_->ReceiveMessage(ConstructAnswerFromOffer(
+      CastMode::kMirroring, false, ReceiverDscp::kSubset));
+
+  EXPECT_FALSE(senders.receiver_supports_dscp);
+  EXPECT_EQ(senders.dscp_mode, UdpSocket::DscpMode::kAF41);
+}
+
+TEST_F(SenderSessionTest, AlwaysMarksAndReportsReceiverSupportWhenConfirmed) {
+  RecreateSessionWithDscp(true, SenderSession::DscpMarking::kAlways);
+  NegotiateMirroringWithValidConfigs();
+
+  EXPECT_CALL(*environment_, SetDscp(UdpSocket::DscpMode::kAF41));
+  SenderSession::ConfiguredSenders senders;
+  EXPECT_CALL(client_, OnNegotiated(session_.get(), _, _))
+      .WillOnce([&senders](const SenderSession*,
+                           SenderSession::ConfiguredSenders arg,
+                           capture_recommendations::Recommendations) {
+        senders = std::move(arg);
+      });
+  message_port_->ReceiveMessage(ConstructAnswerFromOffer(
+      CastMode::kMirroring, false, ReceiverDscp::kAll));
+
+  EXPECT_TRUE(senders.receiver_supports_dscp);
+  EXPECT_EQ(senders.dscp_mode, UdpSocket::DscpMode::kAF41);
+}
+
+TEST_F(SenderSessionTest, DoesNotMarkWhenDscpDisabledEvenWithAlwaysMarking) {
+  RecreateSessionWithDscp(false, SenderSession::DscpMarking::kAlways);
+  NegotiateMirroringWithValidConfigs();
+
+  EXPECT_CALL(*environment_, SetDscp(_)).Times(0);
+  SenderSession::ConfiguredSenders senders;
+  EXPECT_CALL(client_, OnNegotiated(session_.get(), _, _))
+      .WillOnce([&senders](const SenderSession*,
+                           SenderSession::ConfiguredSenders arg,
+                           capture_recommendations::Recommendations) {
+        senders = std::move(arg);
+      });
+  message_port_->ReceiveMessage(ConstructAnswerFromOffer(
+      CastMode::kMirroring, false, ReceiverDscp::kAll));
+
+  EXPECT_FALSE(senders.receiver_supports_dscp);
+  EXPECT_FALSE(senders.dscp_mode.has_value());
+}
+
+TEST_F(SenderSessionTest, AlwaysMarksDuringRemotingNegotiation) {
+  RecreateSessionWithDscp(true, SenderSession::DscpMarking::kAlways);
+  NegotiateRemotingWithValidConfigs();
+
+  EXPECT_CALL(*environment_, SetDscp(UdpSocket::DscpMode::kAF41));
+  SenderSession::ConfiguredSenders senders;
+  EXPECT_CALL(client_, OnNegotiated(session_.get(), _, _))
+      .WillOnce([&senders](const SenderSession*,
+                           SenderSession::ConfiguredSenders arg,
+                           capture_recommendations::Recommendations) {
+        senders = std::move(arg);
+      });
+  message_port_->ReceiveMessage(ConstructAnswerFromOffer(CastMode::kRemoting));
+
+  EXPECT_FALSE(senders.receiver_supports_dscp);
+  EXPECT_EQ(senders.dscp_mode, UdpSocket::DscpMode::kAF41);
 }
 
 TEST_F(SenderSessionTest, InputEventsOptIn) {
