@@ -125,7 +125,7 @@ vars = {
   # Three lines of non-changing comments so that
   # the commit queue can handle CLs rolling perfetto
   # and whatever else without interference from each other.
-  'perfetto_revision': 'e400bd9f4ef919f326e16af4f949a9b3c1cf6ff4',
+  'perfetto_revision': 'ab6b4e54d2dc8a0390934684260dc4e6435435cf',
   # Three lines of non-changing comments so that
   # the commit queue can handle CLs rolling rust
   # and whatever else without interference from each other.
