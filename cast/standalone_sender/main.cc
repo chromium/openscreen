@@ -78,6 +78,15 @@ options:
     -n, --no-looping
           Disable looping the passed in video after it finishes playing.
 
+    -O, --performance-overlay:
+          Enable rendering performance metrics visual overlay onto video
+          frames.
+
+    --overlay-font=path-to-font:
+          Optional path to a TrueType/OpenType font file for the performance
+          overlay. Defaults to probing system monospace fonts with a built-in
+          bitmap fallback.
+
     -q, --disable-dscp: Disable DSCP packet prioritization, used for QoS over
                         the UDP socket connection.
 
@@ -151,6 +160,8 @@ struct Arguments {
   VideoCodec codec = VideoCodec::kVp8;
   std::unique_ptr<TraceLoggingPlatform> trace_logger;
   bool enable_dscp = true;
+  bool enable_performance_overlay = false;
+  std::string overlay_font_path;
 };
 
 std::optional<Arguments> ParseArgs(int argc, char* argv[]) {
@@ -158,6 +169,7 @@ std::optional<Arguments> ParseArgs(int argc, char* argv[]) {
   // between all Open Screen executables. If it is a platform feature
   // being exposed, consider if it applies to the standalone receiver,
   // standalone sender, osp demo, and test_main argument options.
+  constexpr int kOverlayFontOption = 1000;
   const get_opt::option kArgumentOptions[] = {
       {"android-hack", no_argument, nullptr, 'a'},
       {"codec", required_argument, nullptr, 'c'},
@@ -167,6 +179,8 @@ std::optional<Arguments> ParseArgs(int argc, char* argv[]) {
       {"help", no_argument, nullptr, 'h'},
       {"max-bitrate", required_argument, nullptr, 'm'},
       {"no-looping", no_argument, nullptr, 'n'},
+      {"performance-overlay", no_argument, nullptr, 'O'},
+      {"overlay-font", required_argument, nullptr, kOverlayFontOption},
       {"disable-dscp", no_argument, nullptr, 'q'},
       {"remoting", no_argument, nullptr, 'r'},
       {"tracing", no_argument, nullptr, 't'},
@@ -178,7 +192,7 @@ std::optional<Arguments> ParseArgs(int argc, char* argv[]) {
 
   Arguments args;
   int ch = -1;
-  while ((ch = getopt_long(argc, argv, "ac:d:hiDm:nqrtvP", kArgumentOptions,
+  while ((ch = getopt_long(argc, argv, "ac:d:hiDm:nOqrtvP", kArgumentOptions,
                            nullptr)) != -1) {
     switch (ch) {
       case 'a':
@@ -195,6 +209,12 @@ std::optional<Arguments> ParseArgs(int argc, char* argv[]) {
         break;
       case 'n':
         args.should_loop_video = false;
+        break;
+      case 'O':
+        args.enable_performance_overlay = true;
+        break;
+      case kOverlayFontOption:
+        args.overlay_font_path = get_opt::optarg;
         break;
       case 'd':
         args.developer_certificate_path = get_opt::optarg;
@@ -300,17 +320,20 @@ int StandaloneSenderMain(int argc, char* argv[]) {
         *task_runner, std::move(cast_trust_store),
         [&] { task_runner->RequestStopSoon(); });
 
-    cast_agent->Connect({.receiver_endpoint = remote_endpoint,
-                         .path_to_file = args->file_path,
-                         .max_bitrate = args->max_bitrate,
-                         .should_include_video = true,
-                         .use_android_rtp_hack = args->use_android_rtp_hack,
-                         .use_remoting = args->use_remoting,
-                         .should_loop_video = args->should_loop_video,
-                         .codec = args->codec,
-                         .enable_dscp = args->enable_dscp,
-                         .enable_input_events = args->enable_input_events,
-                         .enable_data_channels = args->enable_data_channels});
+    cast_agent->Connect(
+        {.receiver_endpoint = remote_endpoint,
+         .path_to_file = args->file_path,
+         .max_bitrate = args->max_bitrate,
+         .should_include_video = true,
+         .use_android_rtp_hack = args->use_android_rtp_hack,
+         .use_remoting = args->use_remoting,
+         .should_loop_video = args->should_loop_video,
+         .codec = args->codec,
+         .enable_dscp = args->enable_dscp,
+         .enable_input_events = args->enable_input_events,
+         .enable_data_channels = args->enable_data_channels,
+         .enable_performance_overlay = args->enable_performance_overlay,
+         .overlay_font_path = args->overlay_font_path});
   });
 
   // Run the event loop until SIGINT (e.g., CTRL-C at the console) or

@@ -502,6 +502,9 @@ void LoopingFileCastAgent::OnStatisticsUpdated(
     OSP_VLOG << __func__ << ": updated_stats=" << updated_stats;
   }
   last_reported_statistics_ = std::make_optional<SenderStats>(updated_stats);
+  if (file_sender_) {
+    file_sender_->OnStatisticsUpdated(updated_stats);
+  }
 }
 
 void LoopingFileCastAgent::OnReady() {

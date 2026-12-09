@@ -4,11 +4,17 @@
 
 #include "cast/standalone_sender/looping_file_sender.h"
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <span>
 #include <utility>
 
+#if defined(CAST_STANDALONE_SENDER_HAVE_PERFORMANCE_OVERLAY)
+#include "cast/standalone_sender/performance_metrics_overlay.h"
+#endif
 #if defined(CAST_STANDALONE_SENDER_HAVE_LIBAOM)
 #include "cast/standalone_sender/streaming_av1_encoder.h"
 #endif
@@ -16,6 +22,7 @@
 #include "cast/standalone_sender/streaming_ffmpeg_encoder.h"
 #endif
 #include "cast/standalone_sender/streaming_vpx_encoder.h"
+#include "cast/streaming/rtp_time.h"
 #include "platform/base/trivial_clock_traits.h"
 #include "util/osp_logging.h"
 #include "util/trace_logging.h"
@@ -120,6 +127,14 @@ LoopingFileSender::LoopingFileSender(
   bandwidth_being_utilized_ = settings_.max_bitrate / 2;
   UpdateEncoderBitrates();
 
+  if (settings_.enable_performance_overlay) {
+#if defined(CAST_STANDALONE_SENDER_HAVE_PERFORMANCE_OVERLAY)
+    performance_overlay_.emplace(settings_.overlay_font_path);
+#else
+    OSP_LOG_WARN << "--performance-overlay requested, but this build does not "
+                    "have Rust support enabled.";
+#endif
+  }
   if (!settings_.path_to_file.empty()) {
     next_task_.Schedule([this] { SendFileAgain(); }, Alarm::kImmediately);
   }
@@ -150,6 +165,75 @@ void LoopingFileSender::OnInputMessage(InputMessage message) {
                                      event.mouse_event().location().y(), now,
                                      now + std::chrono::milliseconds(500)});
     }
+  }
+}
+
+void LoopingFileSender::OnStatisticsUpdated(const SenderStats& stats) {
+  // Recent latency statistics are zero if no samples arrived in the window.
+  const auto get_recent_latency =
+      [](const SenderStats::StatisticsList& statistics,
+         StatisticType type) -> std::optional<Clock::duration> {
+    const double latency_ms = statistics[static_cast<size_t>(type)];
+    if (!std::isfinite(latency_ms) || latency_ms <= 0.0) {
+      return std::nullopt;
+    }
+    return std::chrono::duration_cast<Clock::duration>(
+        std::chrono::duration<double, std::milli>(latency_ms));
+  };
+  video_queueing_latency_ = get_recent_latency(
+      stats.video_statistics, StatisticType::kRecentQueueingLatencyMs);
+  video_network_latency_ = get_recent_latency(
+      stats.video_statistics, StatisticType::kRecentNetworkLatencyMs);
+  video_e2e_latency_ = get_recent_latency(
+      stats.video_statistics, StatisticType::kRecentEndToEndLatencyMs);
+  audio_e2e_latency_ = get_recent_latency(
+      stats.audio_statistics, StatisticType::kRecentEndToEndLatencyMs);
+
+  const auto get_count = [](const SenderStats::StatisticsList& statistics,
+                            StatisticType type) -> uint64_t {
+    const double value = statistics[static_cast<size_t>(type)];
+    if (!std::isfinite(value) || value <= 0.0) {
+      return 0;
+    }
+    return static_cast<uint64_t>(std::llround(value));
+  };
+  late_video_frames_ =
+      get_count(stats.video_statistics, StatisticType::kNumLateFrames);
+
+  const PacketCountSample sample{
+      .packets_sent =
+          get_count(stats.video_statistics, StatisticType::kNumPacketsSent) +
+          get_count(stats.audio_statistics, StatisticType::kNumPacketsSent),
+      .packets_retransmitted =
+          get_count(stats.video_statistics,
+                    StatisticType::kNumPacketsRetransmitted) +
+          get_count(stats.audio_statistics,
+                    StatisticType::kNumPacketsRetransmitted),
+  };
+  if (!recent_packet_counts_.empty() &&
+      (sample.packets_sent < recent_packet_counts_.back().packets_sent ||
+       sample.packets_retransmitted <
+           recent_packet_counts_.back().packets_retransmitted)) {
+    recent_packet_counts_.clear();
+  }
+  recent_packet_counts_.push_back(sample);
+  // SenderStats updates every 500 ms; 5 snapshots span a ~2 s window matching
+  // kRecentEndToEndLatencyMs.
+  constexpr size_t kRetransmitWindowSamples = 5;
+  while (recent_packet_counts_.size() > kRetransmitWindowSamples) {
+    recent_packet_counts_.pop_front();
+  }
+  const PacketCountSample baseline = recent_packet_counts_.size() >= 2
+                                         ? recent_packet_counts_.front()
+                                         : PacketCountSample{};
+  const uint64_t delta_sent = sample.packets_sent - baseline.packets_sent;
+  const uint64_t delta_retransmitted =
+      sample.packets_retransmitted - baseline.packets_retransmitted;
+  const uint64_t total_transmitted = delta_sent + delta_retransmitted;
+  if (total_transmitted > 0) {
+    retransmit_rate_percent_ = 100.0 *
+                               static_cast<double>(delta_retransmitted) /
+                               static_cast<double>(total_transmitted);
   }
 }
 
@@ -250,12 +334,14 @@ void LoopingFileSender::OnVideoFrame(const AVFrame& av_frame,
       std::max(reference_time, latest_frame_time_.value_or(reference_time));
 
   YuvPlanes planes = GetVisiblePlanes(av_frame);
+  const Resolution source_size{planes.width, planes.height};
+  bool owns_planes = false;
   if (target_resolution_) {
-    const Resolution source_size{planes.width, planes.height};
     const Resolution dest_size =
         GetMaybeDownscaledResolution(source_size, *target_resolution_);
     if (dest_size != source_size) {
       planes = Downscale(planes, dest_size);
+      owns_planes = true;
     }
   }
   // YUV420P subsamples chroma 2x2, and some encoders reject odd sizes, so drop
@@ -263,7 +349,105 @@ void LoopingFileSender::OnVideoFrame(const AVFrame& av_frame,
   planes.width &= ~1;
   planes.height &= ~1;
 
+  // Expire finished click animations up front so we know whether we will write
+  // into `planes`. When drawing onto an unscaled frame, copy out of FFmpeg's
+  // decoded AVFrame first so we never mutate shared decoder DPB buffers.
+  const Clock::time_point now = env_.now();
+  std::erase_if(active_clicks_,
+                [now](const Click& c) { return c.end_time < now; });
+  const bool will_draw_overlay =
+#if defined(CAST_STANDALONE_SENDER_HAVE_PERFORMANCE_OVERLAY)
+      performance_overlay_.has_value() && last_video_stats_.has_value();
+#else
+      false;
+#endif
+  if (!owns_planes && (!active_clicks_.empty() || will_draw_overlay)) {
+    planes = CopyToScratchBuffer(planes);
+    owns_planes = true;
+  }
+
   DrawAnimations(planes);
+#if defined(CAST_STANDALONE_SENDER_HAVE_PERFORMANCE_OVERLAY)
+  // The overlay is drawn after any downscaling, so it is sized for and legible
+  // at the encoded resolution. Encoder stats only become available after a
+  // frame is encoded, so the overlay drawn onto this frame reflects the most
+  // recently encoded frame.
+  if (will_draw_overlay) {
+    const Sender* const sender =
+        video_encoder_ ? video_encoder_->sender() : nullptr;
+    double fps = 0.0;
+    if (recent_encoded_frame_times_.size() >= 2) {
+      const double span_seconds =
+          std::chrono::duration<double>(recent_encoded_frame_times_.back() -
+                                        recent_encoded_frame_times_.front())
+              .count();
+      if (span_seconds > 0.0) {
+        fps = static_cast<double>(recent_encoded_frame_times_.size() - 1) /
+              span_seconds;
+      }
+    }
+    if (fps <= 0.0 &&
+        last_video_stats_->frame_duration > Clock::duration::zero()) {
+      fps =
+          1.0 / std::chrono::duration<double>(last_video_stats_->frame_duration)
+                    .count();
+    }
+
+    // SenderImpl::GetInFlightMediaDuration() expects the next not-yet-enqueued
+    // frame's RTP timestamp so it can include the newest in-flight frame's
+    // duration.
+    const RtpTimeTicks next_rtp_timestamp =
+        sender
+            ? last_video_stats_->rtp_timestamp +
+                  RtpTimeDelta::FromDuration(last_video_stats_->frame_duration,
+                                             sender->config().rtp_timebase)
+            : RtpTimeTicks{};
+
+    const PerformanceOverlayMetrics metrics{
+        .video_codec = settings_.codec,
+        .audio_codec =
+            audio_encoder_ ? AudioCodec::kOpus : AudioCodec::kNotSpecified,
+        .audio_bitrate_bps = audio_encoder_ ? audio_encoder_->GetBitrate() : 0,
+        .is_remoting = settings_.use_remoting,
+        .source_width = source_size.width,
+        .source_height = source_size.height,
+        .frame_id = last_video_stats_->frame_id,
+        .fps = fps,
+        .stream_timecode = (latest_frame_time_ && capture_begin_time_)
+                               ? (*latest_frame_time_ - *capture_begin_time_)
+                               : Clock::duration::zero(),
+        .target_bitrate_bps =
+            video_encoder_ ? video_encoder_->GetTargetBitrate() : 0,
+        .estimated_bandwidth_bps = bandwidth_estimate_,
+        .quantizer = last_video_stats_->quantizer,
+        .rtt = sender ? sender->GetCurrentRoundTripTime()
+                      : Clock::duration::zero(),
+        .in_flight_frames = sender ? sender->GetInFlightFrameCount() : 0,
+        .in_flight_duration =
+            sender ? sender->GetInFlightMediaDuration(next_rtp_timestamp)
+                   : Clock::duration::zero(),
+        .max_in_flight_duration = sender ? sender->GetMaxInFlightMediaDuration()
+                                         : Clock::duration::zero(),
+        .target_playout_delay = sender ? sender->config().target_playout_delay
+                                       : std::chrono::milliseconds::zero(),
+        .dropped_frames =
+            video_encoder_ ? video_encoder_->dropped_frame_count() : 0,
+        .video_queueing_latency = video_queueing_latency_,
+        .video_network_latency = video_network_latency_,
+        .video_e2e_latency = video_e2e_latency_,
+        .audio_e2e_latency = audio_encoder_ ? audio_e2e_latency_ : std::nullopt,
+        .late_video_frames = late_video_frames_,
+        .retransmit_rate_percent = retransmit_rate_percent_,
+        .encode_wall_time = last_video_stats_->encode_wall_time,
+        .encoded_frame_bytes = last_video_stats_->encoded_size,
+        .time_utilization = last_video_stats_->time_utilization(),
+        .space_utilization = last_video_stats_->space_utilization(),
+        .entropy_utilization = last_video_stats_->entropy_utilization(),
+    };
+    performance_overlay_->Draw(
+        performance_metrics_smoother_.Update(now, metrics), planes);
+  }
+#endif
 
   StreamingVideoEncoder::VideoFrame frame{};
   frame.width = planes.width;
@@ -277,9 +461,17 @@ void LoopingFileSender::OnVideoFrame(const AVFrame& av_frame,
   frame.capture_begin_time = capture_begin_time;
   frame.capture_end_time = capture_end_time;
 
-  // TODO(jophba): Add performance metrics visual overlay (based on Stats
-  // callback).
-  video_encoder_->EncodeAndSend(frame, reference_time, {});
+  video_encoder_->EncodeAndSend(
+      frame, reference_time, [this](StreamingVideoEncoder::Stats stats) {
+        const Clock::time_point now = env_.now();
+        recent_encoded_frame_times_.push_back(now);
+        const Clock::time_point cutoff = now - std::chrono::seconds(1);
+        while (recent_encoded_frame_times_.size() > 2 &&
+               recent_encoded_frame_times_.front() < cutoff) {
+          recent_encoded_frame_times_.pop_front();
+        }
+        last_video_stats_ = stats;
+      });
 }
 
 void LoopingFileSender::UpdateStatusOnConsole() {
@@ -394,6 +586,37 @@ YuvPlanes LoopingFileSender::Downscale(const YuvPlanes& source,
       sws_scale(sws_context_, source_data.data(), source_strides.data(), 0,
                 source.height, dest_data.data(), dest_strides.data());
   OSP_CHECK_EQ(scaled_height, dest.height);
+  return dest;
+}
+
+YuvPlanes LoopingFileSender::CopyToScratchBuffer(const YuvPlanes& source) {
+  // 32-byte stride alignment for SIMD and encoder efficiency.
+  const int y_stride = (source.width + 31) & ~31;
+  const int uv_width = (source.width + 1) / 2;
+  const int uv_height = (source.height + 1) / 2;
+  const int uv_stride = (uv_width + 31) & ~31;
+  const size_t y_size = static_cast<size_t>(y_stride) * source.height;
+  const size_t uv_size = static_cast<size_t>(uv_stride) * uv_height;
+  scaled_yuv_buffer_.resize(y_size + 2 * uv_size);
+
+  const std::span<uint8_t> buffer(scaled_yuv_buffer_);
+  YuvPlanes dest{.width = source.width,
+                 .height = source.height,
+                 .y = {buffer.subspan(0, y_size), y_stride},
+                 .u = {buffer.subspan(y_size, uv_size), uv_stride},
+                 .v = {buffer.subspan(y_size + uv_size, uv_size), uv_stride}};
+
+  const auto copy_plane = [](const Plane& src, Plane& dst, int width,
+                             int height) {
+    for (int row = 0; row < height; ++row) {
+      std::copy_n(src.data.data() + static_cast<size_t>(row) * src.stride,
+                  width,
+                  dst.data.data() + static_cast<size_t>(row) * dst.stride);
+    }
+  };
+  copy_plane(source.y, dest.y, source.width, source.height);
+  copy_plane(source.u, dest.u, uv_width, uv_height);
+  copy_plane(source.v, dest.v, uv_width, uv_height);
   return dest;
 }
 

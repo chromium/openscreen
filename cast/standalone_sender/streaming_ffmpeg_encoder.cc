@@ -224,6 +224,7 @@ void StreamingFfmpegEncoder::EncodeAndSend(
     if (work_unit.rtp_timestamp <= last_enqueued_rtp_timestamp_) {
       OSP_LOG_WARN << "VIDEO[" << sender_->config().sender_ssrc
                    << "] Dropping: RTP timestamp not monotonically increasing.";
+      RecordFrameDrop(work_unit.rtp_timestamp);
       return;
     }
   }
@@ -232,6 +233,7 @@ void StreamingFfmpegEncoder::EncodeAndSend(
       sender_->GetMaxInFlightMediaDuration()) {
     OSP_LOG_WARN << "VIDEO[" << sender_->config().sender_ssrc
                  << "] Dropping: In-flight media duration would be too high.";
+    RecordFrameDrop(work_unit.rtp_timestamp);
     return;
   }
 
@@ -511,12 +513,9 @@ void StreamingFfmpegEncoder::SendEncodedFrame(WorkUnitWithResults results) {
   OSP_CHECK(main_task_runner_.IsRunningOnTaskRunner());
 
   if (results.payload.empty()) {
+    RecordFrameDrop(results.rtp_timestamp);
     std::lock_guard<std::mutex> lock(mutex_);
     needs_key_frame_ = true;
-    if (results.stats_callback) {
-      results.stats.frame_id = FrameId::first();
-      results.stats_callback(results.stats);
-    }
     return;
   }
 
@@ -536,8 +535,10 @@ void StreamingFfmpegEncoder::SendEncodedFrame(WorkUnitWithResults results) {
   frame.data = results.payload;
 
   if (sender_->EnqueueFrame(frame) != Sender::OK) {
+    RecordFrameDrop(frame.rtp_timestamp);
     std::lock_guard<std::mutex> lock(mutex_);
     needs_key_frame_ = true;
+    return;
   }
 
   if (results.stats_callback) {

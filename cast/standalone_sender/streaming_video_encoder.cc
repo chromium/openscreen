@@ -55,4 +55,11 @@ void StreamingVideoEncoder::UpdateSpeedSettingForNextFrame(const Stats& stats) {
   OSP_CHECK(std::isfinite(ideal_speed_setting_));
 }
 
+void StreamingVideoEncoder::RecordFrameDrop(RtpTimeTicks rtp_timestamp) {
+  OSP_DCHECK(main_task_runner_.IsRunningOnTaskRunner());
+  ++dropped_frame_count_;
+  sender_->ReportFrameDropEvent(sender_->GetNextFrameId(), rtp_timestamp,
+                                Clock::now());
+}
+
 }  // namespace openscreen::cast

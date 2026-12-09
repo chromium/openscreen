@@ -57,6 +57,14 @@ struct ConnectionSettings {
   // Whether WebTransport-backed DataChannels should be offered.
   bool enable_data_channels = false;
 
+  // Whether to render performance metrics visual overlay onto video frames.
+  bool enable_performance_overlay = false;
+
+  // Optional path to a TrueType/OpenType font file for the performance overlay.
+  // When empty, standard system monospace fonts are probed with a built-in
+  // bitmap fallback.
+  std::string overlay_font_path;
+
   // Configuration details for when the media application has been pre-launched
   // on the receiver prior to initiating the streaming session. Thus, the
   // external caller is strictly responsible for managing and stopping the

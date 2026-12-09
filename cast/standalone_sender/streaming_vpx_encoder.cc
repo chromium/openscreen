@@ -140,6 +140,7 @@ void StreamingVpxEncoder::EncodeAndSend(
       OSP_LOG_WARN << "VIDEO[" << sender_->config().sender_ssrc
                    << "] Dropping: RTP timestamp is not monotonically "
                       "increasing from last frame.";
+      RecordFrameDrop(work_unit.rtp_timestamp);
       return;
     }
   }
@@ -147,6 +148,7 @@ void StreamingVpxEncoder::EncodeAndSend(
       sender_->GetMaxInFlightMediaDuration()) {
     OSP_LOG_WARN << "VIDEO[" << sender_->config().sender_ssrc
                  << "] Dropping: In-flight media duration would be too high.";
+    RecordFrameDrop(work_unit.rtp_timestamp);
     return;
   }
 
@@ -416,10 +418,12 @@ void StreamingVpxEncoder::SendEncodedFrame(WorkUnitWithResults results) {
   frame.data = results.payload;
 
   if (sender_->EnqueueFrame(frame) != Sender::OK) {
+    RecordFrameDrop(frame.rtp_timestamp);
     // Since the frame will not be sent, the encoder's frame dependency chain
     // has been broken. Force a key frame for the next frame.
     std::lock_guard<std::mutex> lock(mutex_);
     needs_key_frame_ = true;
+    return;
   }
 
   if (results.stats_callback) {

@@ -24,8 +24,9 @@ of the most important listed here:
 * standalone_receiver/ - A reference implementation of a receiver application.
   Supports `--enable-input-events` to send SDL mouse events to the sender.
 
-* standalone_sender/ - A reference implementation of a sender application.
-  Supports `--enable-input-events` to receive and log input events from the receiver.
+* [standalone_sender/](standalone_sender/README.md) - A reference implementation of a sender application.
+  Supports `--enable-input-events` to receive and log input events from the receiver,
+  and `-O` / `--performance-overlay` for real-time in-band telemetry.
 
 * [docs/input_demo.md](docs/input_demo.md) - A guide on how to use the Input Event API demo.
 

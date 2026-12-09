@@ -316,4 +316,75 @@ TEST_F(StreamingFfmpegEncoderTest, EncodeAndSendHevcSettleStep) {
   EXPECT_EQ(fake_sender->dependencies().back(),
             EncodedFrame::Dependency::kDependent);
 }
+
+TEST_F(StreamingFfmpegEncoderTest,
+       EnqueueFailureRecordsDropSkipsStatsAndForcesKeyFrame) {
+  StreamingVideoEncoder::Parameters params;
+  params.codec = VideoCodec::kH264;
+  params.num_encode_threads = 2;
+
+  auto sender = std::make_unique<FakeSender>();
+  auto* fake_sender = sender.get();
+  StreamingFfmpegEncoder encoder(params, task_runner_, std::move(sender));
+
+  StreamingVideoEncoder::VideoFrame frame;
+  frame.width = 320;
+  frame.height = 240;
+  frame.duration = std::chrono::milliseconds(33);
+
+  std::vector<uint8_t> y_plane(frame.width * frame.height, 128);
+  std::vector<uint8_t> u_plane((frame.width / 2) * (frame.height / 2), 64);
+  std::vector<uint8_t> v_plane((frame.width / 2) * (frame.height / 2), 64);
+  frame.yuv_planes[0] = y_plane.data();
+  frame.yuv_planes[1] = u_plane.data();
+  frame.yuv_planes[2] = v_plane.data();
+  frame.yuv_strides[0] = frame.width;
+  frame.yuv_strides[1] = frame.width / 2;
+  frame.yuv_strides[2] = frame.width / 2;
+
+  // Frame 0 succeeds and establishes the initial key frame.
+  std::atomic<bool> frame0_stats{false};
+  encoder.EncodeAndSend(frame, FakeClock::now(),
+                        [&frame0_stats](const StreamingVideoEncoder::Stats&) {
+                          frame0_stats.store(true);
+                        });
+  WaitForStats(frame0_stats);
+  ASSERT_TRUE(frame0_stats.load());
+  ASSERT_EQ(fake_sender->enqueued_count(), 1);
+
+  // Frame 1 fails EnqueueFrame(): drop must be recorded, stats_callback must
+  // not run, and the next frame must be forced to a key frame.
+  fake_sender->set_enqueue_result(Sender::PAYLOAD_TOO_LARGE);
+  std::atomic<bool> frame1_stats{false};
+  encoder.EncodeAndSend(frame, FakeClock::now() + std::chrono::milliseconds(33),
+                        [&frame1_stats](const StreamingVideoEncoder::Stats&) {
+                          frame1_stats.store(true);
+                        });
+  for (int i = 0; i < 50; ++i) {
+    task_runner_.RunTasksUntilIdle();
+    if (encoder.dropped_frame_count() >= 1) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  task_runner_.RunTasksUntilIdle();
+  EXPECT_EQ(encoder.dropped_frame_count(), 1u);
+  EXPECT_EQ(fake_sender->dropped_report_count(), 1);
+  EXPECT_FALSE(frame1_stats.load());
+  EXPECT_EQ(fake_sender->enqueued_count(), 1);
+
+  // Frame 2 succeeds and must be a key frame to recover from the dropped
+  // frame.
+  fake_sender->set_enqueue_result(Sender::OK);
+  std::atomic<bool> frame2_stats{false};
+  encoder.EncodeAndSend(frame, FakeClock::now() + std::chrono::milliseconds(66),
+                        [&frame2_stats](const StreamingVideoEncoder::Stats&) {
+                          frame2_stats.store(true);
+                        });
+  WaitForStats(frame2_stats);
+  ASSERT_TRUE(frame2_stats.load());
+  ASSERT_EQ(fake_sender->enqueued_count(), 2);
+  EXPECT_EQ(fake_sender->dependencies()[1],
+            EncodedFrame::Dependency::kKeyFrame);
+}
 }  // namespace openscreen::cast

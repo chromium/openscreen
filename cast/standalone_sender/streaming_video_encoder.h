@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <condition_variable>  // NOLINT
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -15,6 +16,7 @@
 #include <thread>
 #include <vector>
 
+#include "cast/standalone_sender/yuv_planes.h"
 #include "cast/streaming/public/constants.h"
 #include "cast/streaming/public/frame_id.h"
 #include "cast/streaming/public/sender.h"
@@ -27,25 +29,6 @@ namespace openscreen {
 class TaskRunner;
 
 namespace cast {
-
-// A single writable image plane: the pixel bytes and the row stride (the
-// number of bytes between the start of successive rows, which may exceed the
-// plane's width due to alignment padding).
-struct Plane {
-  std::span<uint8_t> data;
-  int stride = 0;
-};
-
-// The three planes of a planar YUV 4:2:0 (I420) image of `width` x `height`
-// pixels. The `u` and `v` chroma planes are subsampled by two in both
-// dimensions relative to `y`.
-struct YuvPlanes {
-  int width = 0;
-  int height = 0;
-  Plane y;
-  Plane u;
-  Plane v;
-};
 
 class StreamingVideoEncoder {
  public:
@@ -179,6 +162,10 @@ class StreamingVideoEncoder {
                              Clock::time_point reference_time,
                              std::function<void(Stats)> stats_callback) = 0;
 
+  const Sender* sender() const { return sender_.get(); }
+
+  uint64_t dropped_frame_count() const { return dropped_frame_count_; }
+
   static constexpr int kMinQuantizer = 0;
   static constexpr int kMaxQuantizer = 63;
 
@@ -195,9 +182,14 @@ class StreamingVideoEncoder {
   // encode, based on the given performance `stats`.
   void UpdateSpeedSettingForNextFrame(const Stats& stats);
 
+  // Records a dropped frame and reports it to the underlying Sender's
+  // statistics collector. Must be called on `main_task_runner_`.
+  void RecordFrameDrop(RtpTimeTicks rtp_timestamp);
+
   const Parameters params_;
   TaskRunner& main_task_runner_;
   std::unique_ptr<Sender> sender_;
+  uint64_t dropped_frame_count_ = 0;
 
   // These represent the magnitude of the AV1 speed setting, where larger values
   // (i.e., faster speed) request less CPU usage but will provide lower video

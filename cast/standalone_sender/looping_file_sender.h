@@ -6,6 +6,8 @@
 #define CAST_STANDALONE_SENDER_LOOPING_FILE_SENDER_H_
 
 #include <algorithm>
+#include <cstdint>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <string>
@@ -15,6 +17,9 @@
 #include "cast/standalone_sender/connection_settings.h"
 #include "cast/standalone_sender/constants.h"
 #include "cast/standalone_sender/file_sender.h"
+#if defined(CAST_STANDALONE_SENDER_HAVE_PERFORMANCE_OVERLAY)
+#include "cast/standalone_sender/performance_metrics_overlay.h"
+#endif
 #include "cast/standalone_sender/simulated_capturer.h"
 #include "cast/standalone_sender/streaming_opus_encoder.h"
 #include "cast/standalone_sender/streaming_video_encoder.h"
@@ -59,6 +64,8 @@ class LoopingFileSender final : public FileSender,
     return capture_begin_time_;
   }
 
+  void OnStatisticsUpdated(const SenderStats& stats) override;
+
   // SimulatedAudioCapturer::Client overrides.
   void OnAudioData(const float* interleaved_samples,
                    int num_samples,
@@ -86,6 +93,10 @@ class LoopingFileSender final : public FileSender,
   // Scales the YUV420P image in `source` to `dest_size`. The returned planes
   // point into `scaled_yuv_buffer_`, so they stay valid until the next call.
   YuvPlanes Downscale(const YuvPlanes& source, Resolution dest_size);
+
+  // Copies the visible YUV420P image in `source` into `scaled_yuv_buffer_` so
+  // in-place drawing never mutates shared decoder reference buffers.
+  YuvPlanes CopyToScratchBuffer(const YuvPlanes& source);
 
   // SimulatedCapturer::Client overrides.
   void OnEndOfFile(SimulatedCapturer* capturer) final;
@@ -117,6 +128,26 @@ class LoopingFileSender final : public FileSender,
 
   std::unique_ptr<StreamingOpusEncoder> audio_encoder_;
   std::unique_ptr<StreamingVideoEncoder> video_encoder_;
+  std::optional<StreamingVideoEncoder::Stats> last_video_stats_;
+#if defined(CAST_STANDALONE_SENDER_HAVE_PERFORMANCE_OVERLAY)
+  std::optional<PerformanceMetricsOverlay> performance_overlay_;
+  PerformanceMetricsSmoother performance_metrics_smoother_;
+#endif
+  std::deque<Clock::time_point> recent_encoded_frame_times_;
+
+  // Receiver feedback from the latest sender statistics.
+  std::optional<Clock::duration> video_queueing_latency_;
+  std::optional<Clock::duration> video_network_latency_;
+  std::optional<Clock::duration> video_e2e_latency_;
+  std::optional<Clock::duration> audio_e2e_latency_;
+  uint64_t late_video_frames_ = 0;
+  std::optional<double> retransmit_rate_percent_;
+
+  struct PacketCountSample {
+    uint64_t packets_sent = 0;
+    uint64_t packets_retransmitted = 0;
+  };
+  std::deque<PacketCountSample> recent_packet_counts_;
 
   int num_capturers_running_ = 0;
   std::optional<Clock::time_point> capture_begin_time_;

@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/config/rust.gni")
 import("//build_overrides/build.gni")
 import("../../gni/openscreen.gni")
 import("../streaming/external_libraries.gni")
@@ -31,6 +32,22 @@ if (!build_with_chromium) {
     if (have_libaom) {
       defines += [ "CAST_STANDALONE_SENDER_HAVE_LIBAOM" ]
       include_dirs += libaom_include_dirs
+    }
+    if (enable_rust) {
+      defines += [ "CAST_STANDALONE_SENDER_HAVE_PERFORMANCE_OVERLAY" ]
+    }
+  }
+
+  if (enable_rust) {
+    openscreen_rust_static_library("overlay_font") {
+      testonly = true
+      crate_root = "overlay_font.rs"
+
+      # Required by CXX bridge macro expansion.
+      allow_unsafe = true
+      sources = [ "overlay_font.rs" ]
+      cxx_bindings = [ "overlay_font.rs" ]
+      deps = [ "//third_party/rust/skrifa/v0_50:lib" ]
     }
   }
 
@@ -65,7 +82,15 @@ if (!build_with_chromium) {
       "receiver_chooser.h",
       "remoting_sender.cc",
       "remoting_sender.h",
+      "yuv_planes.h",
     ]
+    if (enable_rust) {
+      sources += [
+        "performance_metrics_overlay.cc",
+        "performance_metrics_overlay.h",
+      ]
+      deps = [ ":overlay_font" ]
+    }
     include_dirs = []
     lib_dirs = []
     libs = []
@@ -186,6 +211,13 @@ if (!build_with_chromium) {
       "../streaming:common",
       "../streaming:sender",
     ]
+    if (enable_rust) {
+      sources += [
+        "overlay_font_unittest.cc",
+        "performance_metrics_overlay_unittest.cc",
+      ]
+      deps += [ ":overlay_font" ]
+    }
     if (have_external_libs && have_ffmpeg) {
       sources += [
         "looping_file_sender_unittest.cc",

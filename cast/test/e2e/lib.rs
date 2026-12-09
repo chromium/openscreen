@@ -175,3 +175,12 @@ fn test_remoting_mode() -> Result<(), Box<dyn std::error::Error>> {
 fn test_android_hack() -> Result<(), Box<dyn std::error::Error>> {
     run_e2e_session(&["-a"], &[FOUND_OPUS, FOUND_VP8])
 }
+
+/// Validates streaming end-to-end with the performance metrics overlay enabled.
+/// Only registered when the sender is built with external media libraries
+/// (without them, `SyntheticFileSender` ignores `--performance-overlay`).
+#[cfg(cast_sender_has_external_libs)]
+#[gtest(StandaloneE2ETest, PerformanceOverlay)]
+fn test_performance_overlay() -> Result<(), Box<dyn std::error::Error>> {
+    run_e2e_session(&["--performance-overlay"], &[FOUND_OPUS, FOUND_VP8])
+}

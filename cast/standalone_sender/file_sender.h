@@ -11,6 +11,7 @@
 
 #include "cast/standalone_sender/connection_settings.h"
 #include "cast/streaming/public/sender_session.h"
+#include "cast/streaming/public/statistics.h"
 #include "platform/api/time.h"
 
 namespace openscreen {
@@ -42,6 +43,9 @@ class FileSender {
   virtual std::optional<Clock::time_point> GetStreamingStartTime() const {
     return std::nullopt;
   }
+
+  // Called periodically with the session's latest sender statistics.
+  virtual void OnStatisticsUpdated(const SenderStats& stats) {}
 };
 
 }  // namespace cast
