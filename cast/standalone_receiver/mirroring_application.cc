@@ -16,9 +16,12 @@
 #include "cast/streaming/public/receiver_constraints.h"
 #include "cast/streaming/public/receiver_session.h"
 #include "platform/api/task_runner.h"
-#include "platform/api/web_transport.h"
 #include "platform/base/byte_span.h"
 #include "util/osp_logging.h"
+
+#if !defined(BUILD_WITH_CHROMIUM)
+#include "platform/api/web_transport.h"
+#endif
 
 namespace openscreen::cast {
 
@@ -80,7 +83,12 @@ bool MirroringApplication::Launch(const std::string& app_id,
   constraints.enable_dscp = enable_dscp_;
   constraints.supports_input_events = enable_input_events_;
   if (enable_data_channels_) {
+#if !defined(BUILD_WITH_CHROMIUM)
     constraints.create_web_transport_server = &WebTransportServer::Create;
+#else
+    OSP_LOG_WARN << "DataChannels are not supported in Chromium builds of "
+                    "cast_receiver.";
+#endif
   }
   current_session_ = std::make_unique<ReceiverSession>(
       *controller_, *environment_, *message_port, std::move(constraints));
