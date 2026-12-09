@@ -2,10 +2,55 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/config/rust.gni")
+import("//build_overrides/build.gni")
 import("../gni/openscreen.gni")
 
 if (!is_win) {
   visibility = [ "./*" ]
+
+  if (enable_rust) {
+    openscreen_rust_static_library("varuint") {
+      crate_name = "osp_varuint"
+      crate_root = "varuint.rs"
+      sources = [ crate_root ]
+    }
+
+    openscreen_rust_static_library("cbor") {
+      crate_name = "osp_cbor"
+      crate_root = "cbor.rs"
+      sources = [ crate_root ]
+      public_deps = [ ":varuint" ]
+    }
+
+    openscreen_rust_static_library("osp") {
+      visibility += [ "*" ]
+      crate_name = "osp"
+      crate_root = "lib.rs"
+      sources = [ crate_root ]
+      public_deps = [
+        ":cbor",
+        ":varuint",
+      ]
+    }
+
+    if (!build_with_chromium) {
+      openscreen_rust_static_library("osp_crate_unittests") {
+        testonly = true
+        is_gtest_unittests = true
+        crate_name = "osp_crate_unittests"
+        crate_root = "unittests/lib.rs"
+        sources = [
+          "unittests/codec.rs",
+          "unittests/lib.rs",
+        ]
+        deps = [
+          ":osp",
+          "//testing/rust_gtest_interop",
+        ]
+      }
+    }
+  }
 
   openscreen_source_set("unittests") {
     testonly = true
@@ -25,5 +70,9 @@ if (!is_win) {
       "../util",
       "public",
     ]
+
+    if (enable_rust && !build_with_chromium) {
+      deps += [ ":osp_crate_unittests" ]
+    }
   }
 }
