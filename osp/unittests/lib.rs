@@ -5,3 +5,4 @@
 //! Unit tests for the `osp` crate, run inside `openscreen_unittests`.
 
 mod codec;
+mod messages;

@@ -7,4 +7,7 @@
 //! Rust embedders depend directly on `//osp` (`use osp::...`).
 
 pub use osp_cbor as cbor;
+pub use osp_messages as messages;
 pub use osp_varuint as varuint;
+
+pub use osp_messages::{decode_framed_message, encode_framed_message, MessageDemuxer, OspMessage};
