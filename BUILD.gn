@@ -115,6 +115,9 @@ openscreen_source_set("openscreen_unittests_all") {
   }
   if (!build_with_chromium) {
     public_deps += [ "cast/standalone_sender:unittests" ]
+    if (is_linux || is_mac || is_chromeos || is_android) {
+      public_deps += [ "cast/standalone_receiver:unittests" ]
+    }
     if (!is_win) {
       public_deps += [ "osp:unittests" ]
     }

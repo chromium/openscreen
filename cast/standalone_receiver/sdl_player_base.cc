@@ -4,6 +4,7 @@
 
 #include "cast/standalone_receiver/sdl_player_base.h"
 
+#include <algorithm>
 #include <chrono>
 #include <sstream>
 #include <utility>
@@ -97,7 +98,7 @@ void SDLPlayerBase::OnFramesReady(size_t buffer_size) {
   }
 
   // Consume the next frame.
-  const Clock::time_point start_time = now_();
+  const Clock::time_point consume_start = now_();
   buffer_.Resize(buffer_size);
   EncodedFrame frame = receiver_.ConsumeNextFrame(buffer_.AsByteBuffer());
 
@@ -107,14 +108,19 @@ void SDLPlayerBase::OnFramesReady(size_t buffer_size) {
   // Create the tracking state for the frame in the player pipeline.
   OSP_CHECK_EQ(frames_to_render_.count(frame.frame_id), 0);
   PendingFrame& pending_frame = frames_to_render_[frame.frame_id];
-  pending_frame.start_time = start_time;
   pending_frame.rtp_timestamp = frame.rtp_timestamp;
 
   pending_frame.presentation_time = ResyncAndDeterminePresentationTime(frame);
 
   // Start decoding the frame. This call may synchronously call back into the
-  // AVCodecDecoder::Client methods in this class.
+  // AVCodecDecoder::Client methods in this class, including OnFatalError()
+  // which can synchronously destroy `this`.
+  const WeakPtr<SDLPlayerBase> weak_this = weak_factory_.GetWeakPtr();
+  current_decode_start_time_ = consume_start;
   decoder_.Decode(frame.frame_id, buffer_);
+  if (weak_this) {
+    current_decode_start_time_.reset();
+  }
 }
 
 void SDLPlayerBase::OnFrameDecoded(FrameId frame_id, const AVFrame& frame) {
@@ -126,6 +132,14 @@ void SDLPlayerBase::OnFrameDecoded(FrameId frame_id, const AVFrame& frame) {
   // av_clone_frame() does a shallow copy here, incrementing a ref-count on the
   // memory backing the frame.
   it->second.decoded_frame = AVFrameUniquePtr(av_frame_clone(&frame));
+  if (current_decode_start_time_) {
+    const Clock::time_point decode_end = now_();
+    it->second.decode_time = std::max(Clock::duration::zero(),
+                                      decode_end - *current_decode_start_time_);
+    // Advance the start timestamp so if Decoder::Decode() emits multiple frames
+    // in one call, earlier decode time is not double-counted.
+    *current_decode_start_time_ = decode_end;
+  }
   TRACE_FLOW_STEP(TraceCategory::kStandaloneReceiver, "Frame.Decoded",
                   GetFlowId(frame_id));
   ResumeRendering();
@@ -196,37 +210,51 @@ void SDLPlayerBase::RenderAndSchedulePresentation() {
   current_frame_ = std::move(it->second);
   frames_to_render_.erase(it);
 
+  const Clock::time_point render_start = now_();
   TRACE_FLOW_STEP(TraceCategory::kStandaloneReceiver, "Frame.Render.Begin",
                   GetFlowId(frame_id));
-  const ErrorOr<Clock::time_point> presentation_time =
+  const ErrorOr<Clock::time_point> scheduled_present_time =
       RenderNextFrame(current_frame_);
   TRACE_FLOW_STEP(TraceCategory::kStandaloneReceiver, "Frame.Render.End",
                   GetFlowId(frame_id));
-  if (!presentation_time) {
-    OnFatalError(presentation_time.error().message());
+  if (!scheduled_present_time) {
+    OnFatalError(scheduled_present_time.error().message());
     return;
   }
+  const Clock::duration render_time =
+      std::max(Clock::duration::zero(), now_() - render_start);
+
+  // Subclasses such as SDLAudioPlayer may schedule Present() earlier than
+  // `current_frame_.presentation_time` to account for audio buffer lead time.
+  // Add that lead time back when reporting playout so statistics reflect actual
+  // playout rather than buffer submission.
+  const Clock::duration playout_lead_time =
+      std::max(Clock::duration::zero(), current_frame_.presentation_time -
+                                            scheduled_present_time.value());
   state_ = kScheduledToPresent;
   presentation_alarm_.Schedule(
-      [this, frame_id, rtp_timestamp = current_frame_.rtp_timestamp] {
+      [this, frame_id, rtp_timestamp = current_frame_.rtp_timestamp,
+       playout_lead_time] {
         Present();
         if (state_ == kScheduledToPresent) {
           state_ = kPresented;
         }
-        receiver_.ReportPlayoutEvent(frame_id, rtp_timestamp, now_());
+        receiver_.ReportPlayoutEvent(frame_id, rtp_timestamp,
+                                     now_() + playout_lead_time);
         ResumeRendering();
       },
-      presentation_time.value());
+      scheduled_present_time.value());
 
   // Resume consuming/decoding frames, since some of the prior OnFramesReady()
   // calls may have been ignored to leave things in the Receiver's queue.
   ResumeDecoding();
 
-  // Compute how long it took to decode/render this frame, and notify the
+  // Compute how long it took to consume, decode, and render this frame
+  // (excluding time spent queued awaiting presentation), and notify the
   // Receiver of the recent-average per-frame processing time. This is used by
   // the Receiver to determine when to drop late frames.
   const Clock::duration measured_processing_time =
-      now_() - current_frame_.start_time;
+      current_frame_.decode_time + render_time;
   constexpr int kCumulativeAveragePoints = 8;
   recent_processing_time_ =
       ((kCumulativeAveragePoints - 1) * recent_processing_time_ +

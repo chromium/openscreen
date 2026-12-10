@@ -9,6 +9,7 @@
 
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 
 #include "cast/standalone_receiver/decoder.h"
@@ -19,6 +20,7 @@
 #include "platform/api/time.h"
 #include "platform/base/error.h"
 #include "platform/base/trace_logging_types.h"
+#include "util/weak_ptr.h"
 
 namespace openscreen::cast {
 
@@ -85,7 +87,9 @@ class SDLPlayerBase : public Receiver::Consumer, public Decoder::Client {
 
  private:
   struct PendingFrame : public PresentableFrame {
-    Clock::time_point start_time;
+    // Active time spent consuming and decoding this frame, excluding time spent
+    // waiting in `frames_to_render_` for presentation.
+    Clock::duration decode_time{};
     RtpTimeTicks rtp_timestamp;
 
     PendingFrame();
@@ -166,6 +170,11 @@ class SDLPlayerBase : public Receiver::Consumer, public Decoder::Client {
   // can determine when to drop late frames.
   Clock::duration recent_processing_time_{};
 
+  // Start timestamp of the active consume + decode call inside OnFramesReady(),
+  // used by OnFrameDecoded() to measure decode processing time without
+  // including pipeline queue wait time.
+  std::optional<Clock::time_point> current_decode_start_time_;
+
   // Alarms that execute the various stages of the player pipeline at certain
   // times.
   Alarm decode_alarm_;
@@ -177,6 +186,10 @@ class SDLPlayerBase : public Receiver::Consumer, public Decoder::Client {
   // to remain in the Receiver's queue until this player is ready to process
   // them.
   static constexpr int kMaxFramesInPipeline = 8;
+
+  // Must remain the last member so weak pointers are invalidated before other
+  // members are destroyed.
+  WeakPtrFactory<SDLPlayerBase> weak_factory_{this};
 };
 
 }  // namespace openscreen::cast
