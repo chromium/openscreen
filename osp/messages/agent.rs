@@ -4,19 +4,66 @@
 
 //! W3C OSP `agent-info` and SPAKE2 authentication messages.
 
-use crate::codec::{bytes, cbor_enum, cbor_messages, cbor_struct_codec, MAX_PREALLOCATED_ITEMS};
-use osp_cbor::{CborError, CborReader};
+use bitflags::bitflags;
 
-cbor_enum! {
-    pub enum AgentCapability {
-        ReceiveAudio = 1,
-        ReceiveVideo = 2,
-        ReceivePresentation = 3,
-        ControlPresentation = 4,
-        ReceiveRemotePlayback = 5,
-        ControlRemotePlayback = 6,
-        ReceiveStreaming = 7,
-        SendStreaming = 8,
+use crate::codec::{bytes, cbor_enum, cbor_messages, cbor_struct_codec, CborDecode, CborEncode};
+use osp_cbor::{CborError, CborReader, CborWriter};
+
+bitflags! {
+    /// Set of W3C OSP `agent-capability` flags advertised in `agent-info`.
+    ///
+    /// Stored as a compact bitset rather than a `Vec` so decoding does not
+    /// allocate and repeated wire entries cannot inflate memory usage.
+    #[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Hash)]
+    #[must_use]
+    pub struct AgentCapabilities: u8 {
+        const RECEIVE_AUDIO = 1 << 0;
+        const RECEIVE_VIDEO = 1 << 1;
+        const RECEIVE_PRESENTATION = 1 << 2;
+        const CONTROL_PRESENTATION = 1 << 3;
+        const RECEIVE_REMOTE_PLAYBACK = 1 << 4;
+        const CONTROL_REMOTE_PLAYBACK = 1 << 5;
+        const RECEIVE_STREAMING = 1 << 6;
+        const SEND_STREAMING = 1 << 7;
+    }
+}
+
+impl AgentCapabilities {
+    const WIRE_FLAGS: [(u64, Self); 8] = [
+        (1, Self::RECEIVE_AUDIO),
+        (2, Self::RECEIVE_VIDEO),
+        (3, Self::RECEIVE_PRESENTATION),
+        (4, Self::CONTROL_PRESENTATION),
+        (5, Self::RECEIVE_REMOTE_PLAYBACK),
+        (6, Self::CONTROL_REMOTE_PLAYBACK),
+        (7, Self::RECEIVE_STREAMING),
+        (8, Self::SEND_STREAMING),
+    ];
+}
+
+impl CborEncode for AgentCapabilities {
+    fn encode_cbor(&self, w: &mut CborWriter) {
+        let count = Self::WIRE_FLAGS.iter().filter(|(_, flag)| self.contains(*flag)).count();
+        w.write_array_header(count);
+        for &(wire, flag) in &Self::WIRE_FLAGS {
+            if self.contains(flag) {
+                w.write_uint(wire);
+            }
+        }
+    }
+}
+
+impl CborDecode for AgentCapabilities {
+    fn decode_cbor(r: &mut CborReader<'_>) -> Result<Self, CborError> {
+        let len = r.read_array_header()?;
+        let mut caps = Self::empty();
+        for _ in 0..len {
+            let value = r.read_uint()?;
+            if let Some(&(_, flag)) = Self::WIRE_FLAGS.iter().find(|&&(wire, _)| wire == value) {
+                caps.insert(flag);
+            }
+        }
+        Ok(caps)
     }
 }
 
@@ -24,26 +71,15 @@ cbor_enum! {
 pub struct AgentInfo {
     pub display_name: String,
     pub model_name: String,
-    pub capabilities: Vec<AgentCapability>,
+    pub capabilities: AgentCapabilities,
     pub state_token: String,
     pub locales: Vec<String>,
-}
-
-fn decode_capabilities(r: &mut CborReader<'_>) -> Result<Vec<AgentCapability>, CborError> {
-    let len = r.read_array_header()?;
-    let mut caps = Vec::with_capacity(len.min(MAX_PREALLOCATED_ITEMS));
-    for _ in 0..len {
-        if let Ok(cap) = AgentCapability::from_u64(r.read_uint()?) {
-            caps.push(cap);
-        }
-    }
-    Ok(caps)
 }
 
 cbor_struct_codec!(AgentInfo {
     (default 0 => display_name = String::new()),
     (default 1 => model_name = String::new()),
-    (default 2 => capabilities = Vec::new(), dec decode_capabilities),
+    (default 2 => capabilities = AgentCapabilities::empty()),
     (default 3 => state_token = String::new()),
     (default 4 => locales = Vec::new()),
 });

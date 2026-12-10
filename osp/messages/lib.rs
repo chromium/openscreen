@@ -13,7 +13,7 @@ mod common;
 mod framing;
 mod presentation;
 
-pub use agent::{AgentCapability, AgentInfo, AuthSpake2PskStatus, AuthStatusResult};
+pub use agent::{AgentCapabilities, AgentInfo, AuthSpake2PskStatus, AuthStatusResult};
 pub use common::OspResult;
 pub use framing::{
     decode_framed_message, encode_framed_message, MessageDemuxer, OspMessage,

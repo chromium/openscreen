@@ -6,8 +6,9 @@
 
 use osp::cbor::{CborError, CborReader, CborWriter};
 use osp::messages::{
-    decode_framed_message, encode_framed_message, AgentCapability, AgentInfo, AuthSpake2PskStatus,
-    AuthStatusResult, ConnectionMessage, MessageDemuxer, OspMessage, OspResult, UrlAvailability,
+    decode_framed_message, encode_framed_message, AgentCapabilities, AgentInfo,
+    AuthSpake2PskStatus, AuthStatusResult, ConnectionMessage, MessageDemuxer, OspMessage,
+    OspResult, UrlAvailability,
 };
 use osp::varuint::{encode_varuint, MessageType, VarUintError};
 use rust_gtest_interop::prelude::*;
@@ -52,10 +53,8 @@ fn test_agent_and_presentation_messages_roundtrip() {
             agent_info: AgentInfo {
                 display_name: "Living Room TV".to_owned(),
                 model_name: "Model X".to_owned(),
-                capabilities: vec![
-                    AgentCapability::ReceivePresentation,
-                    AgentCapability::ReceiveRemotePlayback,
-                ],
+                capabilities: AgentCapabilities::RECEIVE_PRESENTATION
+                    | AgentCapabilities::RECEIVE_REMOTE_PLAYBACK,
                 state_token: "token".to_owned(),
                 locales: vec!["en-US".to_owned()],
             },
@@ -268,7 +267,7 @@ fn test_message_decoder_handles_unknown_enum_values() {
         OspMessage::AgentInfoResponse {
             request_id: 1,
             agent_info: AgentInfo {
-                capabilities: vec![AgentCapability::ReceivePresentation],
+                capabilities: AgentCapabilities::RECEIVE_PRESENTATION,
                 ..AgentInfo::default()
             },
         }
@@ -362,4 +361,79 @@ fn test_demuxer_drops_stream_state_on_fin_error_and_reset() {
     }));
     expect_eq!(demux.push_stream_data(3, &bad, false), Err(CborError::Malformed));
     expect_eq!(demux.push_stream_data(3, &a_wire, false), Ok(vec![a]));
+}
+
+#[gtest(OspTest, AgentCapabilitiesBitsetDeduplicatesAndEncodesCanonically)]
+fn test_agent_capabilities_bitset() {
+    let mut caps = AgentCapabilities::SEND_STREAMING;
+    expect_false!(caps.is_empty());
+    expect_true!(caps.contains(AgentCapabilities::SEND_STREAMING));
+    expect_false!(caps.contains(AgentCapabilities::RECEIVE_AUDIO));
+
+    caps.insert(AgentCapabilities::RECEIVE_AUDIO);
+    caps.insert(AgentCapabilities::RECEIVE_AUDIO);
+    caps.remove(AgentCapabilities::SEND_STREAMING);
+    expect_eq!(caps.iter().collect::<Vec<_>>(), vec![AgentCapabilities::RECEIVE_AUDIO]);
+    expect_true!(format!("{caps:?}").contains("RECEIVE_AUDIO"));
+
+    let a = AgentCapabilities::RECEIVE_STREAMING | AgentCapabilities::RECEIVE_AUDIO;
+    let b = AgentCapabilities::RECEIVE_AUDIO | AgentCapabilities::RECEIVE_STREAMING;
+    expect_eq!(a, b);
+    expect_true!(AgentCapabilities::empty().is_empty());
+    expect_eq!(AgentCapabilities::default(), AgentCapabilities::empty());
+
+    // Roundtrip all eight W3C OSP capabilities and verify canonical ascending
+    // wire order `[1, 2, 3, 4, 5, 6, 7, 8]`.
+    let all_caps = OspMessage::AgentInfoResponse {
+        request_id: 6,
+        agent_info: AgentInfo { capabilities: AgentCapabilities::all(), ..AgentInfo::default() },
+    };
+    expect_eq!(roundtrip(&all_caps), all_caps);
+    let all_wire = encode_framed_message(&all_caps).unwrap();
+    expect_true!(all_wire.windows(9).any(|w| w == [0x88, 1, 2, 3, 4, 5, 6, 7, 8]));
+
+    // Decode out-of-order entries with 1,024 duplicate `RECEIVE_AUDIO` (1)
+    // entries plus unknown 99.
+    let agent_info = frame(MessageType::AgentInfoResponse as u64, |w| {
+        w.write_map_header(2);
+        w.write_uint(0);
+        w.write_uint(7);
+        w.write_uint(1);
+        w.write_map_header(1);
+        w.write_uint(2);
+        w.write_array_header(1026);
+        w.write_uint(3);
+        w.write_uint(99);
+        for _ in 0..1024 {
+            w.write_uint(1);
+        }
+    });
+    let (decoded, _) = decode_framed_message(&agent_info).unwrap();
+    let expected = OspMessage::AgentInfoResponse {
+        request_id: 7,
+        agent_info: AgentInfo {
+            capabilities: AgentCapabilities::RECEIVE_AUDIO
+                | AgentCapabilities::RECEIVE_PRESENTATION,
+            ..AgentInfo::default()
+        },
+    };
+    expect_eq!(decoded, expected);
+
+    // Re-encoding emits canonical ascending order `[1, 3]` -> `[0x82, 0x01,
+    // 0x03]`.
+    let reencoded = encode_framed_message(&decoded).unwrap();
+    expect_true!(reencoded.windows(3).any(|w| w == [0x82, 0x01, 0x03]));
+
+    // Non-uint entry fails cleanly.
+    let bad = frame(MessageType::AgentInfoResponse as u64, |w| {
+        w.write_map_header(2);
+        w.write_uint(0);
+        w.write_uint(7);
+        w.write_uint(1);
+        w.write_map_header(1);
+        w.write_uint(2);
+        w.write_array_header(1);
+        w.write_str("bad");
+    });
+    expect_eq!(decode_framed_message(&bad), Err(CborError::Malformed));
 }
