@@ -5,6 +5,8 @@
 #include "cast/streaming/impl/statistics_analyzer.h"
 
 #include <algorithm>
+#include <chrono>
+#include <ratio>
 
 #include "cast/streaming/impl/statistics_common.h"
 #include "platform/base/trivial_clock_traits.h"
@@ -17,6 +19,15 @@ using openscreen::clock_operators::operator<<;
 namespace {
 
 constexpr Clock::duration kAnalysisInterval = std::chrono::milliseconds(500);
+
+// The window over which kRecent*LatencyMs stats are averaged. Receiver events
+// arrive in batches: receivers send RTCP reports at least every
+// kRtcpReportInterval (500 ms), and events are analyzed every
+// kAnalysisInterval (500 ms). Two seconds spans four analysis intervals, so
+// each update replaces only about a quarter of the samples and the window is
+// unlikely to empty out between reports, while short latency spikes remain
+// visible instead of being averaged away.
+constexpr Clock::duration kRecentLatencyWindow = std::chrono::seconds(2);
 
 constexpr size_t kMaxRecentPacketInfoMapSize = 1000;
 constexpr size_t kMaxRecentFrameInfoMapSize = 200;
@@ -70,18 +81,20 @@ void StatisticsAnalyzer::InitHistograms() {
 }
 
 void StatisticsAnalyzer::AnalyzeStatistics() {
-  ProcessFrameEvents(statistics_collector_->TakeRecentFrameEvents());
-  ProcessPacketEvents(statistics_collector_->TakeRecentPacketEvents());
-  SendStatistics();
+  const Clock::time_point analysis_time = now_();
+  ProcessFrameEvents(statistics_collector_->TakeRecentFrameEvents(),
+                     analysis_time);
+  ProcessPacketEvents(statistics_collector_->TakeRecentPacketEvents(),
+                      analysis_time);
+  SendStatistics(analysis_time);
   ScheduleAnalysis();
 }
 
-void StatisticsAnalyzer::SendStatistics() {
+void StatisticsAnalyzer::SendStatistics(Clock::time_point end_time) {
   if (!stats_client_) {
     return;
   }
 
-  const Clock::time_point end_time = now_();
   stats_client_->OnStatisticsUpdated(SenderStats{
       .audio_statistics =
           ConstructStatisticsList(end_time, StatisticsEvent::MediaType::kAudio),
@@ -92,7 +105,8 @@ void StatisticsAnalyzer::SendStatistics() {
 }
 
 void StatisticsAnalyzer::ProcessFrameEvents(
-    const std::vector<FrameEvent>& frame_events) {
+    const std::vector<FrameEvent>& frame_events,
+    Clock::time_point analysis_time) {
   for (FrameEvent frame_event : frame_events) {
     offset_estimator_->OnFrameEvent(frame_event);
 
@@ -111,12 +125,13 @@ void StatisticsAnalyzer::ProcessFrameEvents(
     }
 
     RecordEventTimes(frame_event);
-    RecordFrameLatencies(frame_event);
+    RecordFrameLatencies(frame_event, analysis_time);
   }
 }
 
 void StatisticsAnalyzer::ProcessPacketEvents(
-    const std::vector<PacketEvent>& packet_events) {
+    const std::vector<PacketEvent>& packet_events,
+    Clock::time_point analysis_time) {
   for (PacketEvent packet_event : packet_events) {
     offset_estimator_->OnPacketEvent(packet_event);
 
@@ -136,7 +151,7 @@ void StatisticsAnalyzer::ProcessPacketEvents(
     RecordEventTimes(packet_event);
     if (packet_event.type == StatisticsEvent::Type::kPacketSentToNetwork ||
         packet_event.type == StatisticsEvent::Type::kPacketReceived) {
-      RecordPacketLatencies(packet_event);
+      RecordPacketLatencies(packet_event, analysis_time);
     } else if (packet_event.type ==
                StatisticsEvent::Type::kPacketRetransmitted) {
       // We only measure network latency for packets that are not retransmitted.
@@ -145,7 +160,8 @@ void StatisticsAnalyzer::ProcessPacketEvents(
   }
 }
 
-void StatisticsAnalyzer::RecordFrameLatencies(const FrameEvent& frame_event) {
+void StatisticsAnalyzer::RecordFrameLatencies(const FrameEvent& frame_event,
+                                              Clock::time_point analysis_time) {
   FrameInfoMap& frame_infos = recent_frame_infos_.Get(frame_event.media_type);
 
   // Event is too old, don't bother.
@@ -224,6 +240,9 @@ void StatisticsAnalyzer::RecordFrameLatencies(const FrameEvent& frame_event) {
             *adjusted_timestamp - it->second.capture_begin_time;
         AddToLatencyAggregrate(StatisticType::kAvgEndToEndLatencyMs,
                                e2e_latency, frame_event.media_type);
+        AddToRecentLatencyWindow(StatisticType::kRecentEndToEndLatencyMs,
+                                 e2e_latency, frame_event.media_type,
+                                 analysis_time);
         AddToHistogram(HistogramType::kEndToEndLatencyMs,
                        frame_event.media_type, InMilliseconds(e2e_latency));
       }
@@ -242,7 +261,8 @@ void StatisticsAnalyzer::RecordFrameLatencies(const FrameEvent& frame_event) {
 }
 
 void StatisticsAnalyzer::RecordPacketLatencies(
-    const PacketEvent& packet_event) {
+    const PacketEvent& packet_event,
+    Clock::time_point analysis_time) {
   FrameInfoMap& frame_infos = recent_frame_infos_.Get(packet_event.media_type);
 
   // Queueing latency is the time from when a frame is encoded to when the
@@ -256,6 +276,9 @@ void StatisticsAnalyzer::RecordPacketLatencies(
           packet_event.timestamp - it->second.encode_end_time;
       AddToLatencyAggregrate(StatisticType::kAvgQueueingLatencyMs,
                              queueing_latency, packet_event.media_type);
+      AddToRecentLatencyWindow(StatisticType::kRecentQueueingLatencyMs,
+                               queueing_latency, packet_event.media_type,
+                               analysis_time);
       AddToHistogram(HistogramType::kQueueingLatencyMs, packet_event.media_type,
                      InMilliseconds(queueing_latency));
     }
@@ -306,6 +329,8 @@ void StatisticsAnalyzer::RecordPacketLatencies(
     const auto latency = packet_received_time - packet_sent_time;
     AddToLatencyAggregrate(StatisticType::kAvgNetworkLatencyMs, latency,
                            packet_event.media_type);
+    AddToRecentLatencyWindow(StatisticType::kRecentNetworkLatencyMs, latency,
+                             packet_event.media_type, analysis_time);
     AddToHistogram(HistogramType::kNetworkLatencyMs, packet_event.media_type,
                    InMilliseconds(latency));
 
@@ -374,6 +399,31 @@ void StatisticsAnalyzer::AddToLatencyAggregrate(
   }
 }
 
+void StatisticsAnalyzer::AddToRecentLatencyWindow(
+    StatisticType recent_stat,
+    Clock::duration latency_delta,
+    StatisticsEvent::MediaType media_type,
+    Clock::time_point analysis_time) {
+  if (!stats_client_) {
+    return;
+  }
+  std::deque<TimestampedLatency>& latencies =
+      recent_latencies_.Get(media_type)[recent_stat];
+  PruneExpiredRecentLatencies(latencies, analysis_time);
+  latencies.push_back(
+      {.processed_time = analysis_time, .latency = latency_delta});
+}
+
+// static
+void StatisticsAnalyzer::PruneExpiredRecentLatencies(
+    std::deque<TimestampedLatency>& latencies,
+    Clock::time_point end_time) {
+  while (!latencies.empty() &&
+         end_time - latencies.front().processed_time >= kRecentLatencyWindow) {
+    latencies.pop_front();
+  }
+}
+
 void StatisticsAnalyzer::AddToHistogram(HistogramType histogram,
                                         StatisticsEvent::MediaType media_type,
                                         int64_t sample) {
@@ -405,6 +455,15 @@ SenderStats::StatisticsList StatisticsAnalyzer::ConstructStatisticsList(
   };
   for (StatisticType type : kSupportedLatencyStats) {
     PopulateAvgLatencyStat(type, media_type, stats_list);
+  }
+
+  constexpr StatisticType kSupportedRecentLatencyStats[] = {
+      StatisticType::kRecentEndToEndLatencyMs,
+      StatisticType::kRecentQueueingLatencyMs,
+      StatisticType::kRecentNetworkLatencyMs,
+  };
+  for (StatisticType type : kSupportedRecentLatencyStats) {
+    PopulateRecentLatencyStat(type, media_type, end_time, stats_list);
   }
 
   // kEncodeRateKbps
@@ -500,6 +559,32 @@ void StatisticsAnalyzer::PopulateAvgLatencyStat(
         InMilliseconds(it->second.sum_latency) / it->second.data_point_counter;
     stats_list[static_cast<int>(stat)] = avg_latency;
   }
+}
+
+void StatisticsAnalyzer::PopulateRecentLatencyStat(
+    StatisticType stat,
+    StatisticsEvent::MediaType media_type,
+    Clock::time_point end_time,
+    SenderStats::StatisticsList& stats_list) {
+  RecentLatencyMap& recent_map = recent_latencies_.Get(media_type);
+  const auto it = recent_map.find(stat);
+  if (it == recent_map.end()) {
+    return;
+  }
+
+  std::deque<TimestampedLatency>& latencies = it->second;
+  PruneExpiredRecentLatencies(latencies, end_time);
+  if (latencies.empty()) {
+    return;
+  }
+
+  Clock::duration sum_latency{};
+  for (const TimestampedLatency& entry : latencies) {
+    sum_latency += entry.latency;
+  }
+  stats_list[static_cast<int>(stat)] =
+      std::chrono::duration<double, std::milli>(sum_latency).count() /
+      static_cast<double>(latencies.size());
 }
 
 void StatisticsAnalyzer::PopulateFrameBitrateStat(

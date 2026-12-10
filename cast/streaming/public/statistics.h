@@ -86,8 +86,24 @@ enum class StatisticType {
   // counted in kNumPacketsSent or kPacketTransmissionRateKbps.
   kNumPacketsRetransmitted,
 
+  // Like kAvgEndToEndLatencyMs, but averaged only over frames whose playout
+  // was reported within a recent time window instead of the entire session,
+  // so that it tracks changes in latency during a session. Zero if no frames
+  // were reported in the window.
+  kRecentEndToEndLatencyMs,
+
+  // Like kAvgQueueingLatencyMs, but averaged only over packets sent within a
+  // recent time window instead of the entire session. Zero if no packets were
+  // reported in the window.
+  kRecentQueueingLatencyMs,
+
+  // Like kAvgNetworkLatencyMs, but averaged only over packets received within
+  // a recent time window instead of the entire session. Zero if no packets
+  // were reported in the window.
+  kRecentNetworkLatencyMs,
+
   // The number of statistic types.
-  kNumTypes = kNumPacketsRetransmitted + 1
+  kNumTypes = kRecentNetworkLatencyMs + 1
 };
 
 enum class HistogramType {

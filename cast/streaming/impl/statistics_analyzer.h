@@ -5,6 +5,7 @@
 #ifndef CAST_STREAMING_IMPL_STATISTICS_ANALYZER_H_
 #define CAST_STREAMING_IMPL_STATISTICS_ANALYZER_H_
 
+#include <deque>
 #include <map>
 #include <memory>
 #include <optional>
@@ -52,6 +53,12 @@ class StatisticsAnalyzer {
     Clock::duration sum_latency;
   };
 
+  struct TimestampedLatency {
+    // When the analyzer processed the event that produced this data point.
+    Clock::time_point processed_time;
+    Clock::duration latency;
+  };
+
   struct FrameInfo {
     Clock::time_point capture_begin_time = Clock::time_point::min();
     Clock::time_point capture_end_time = Clock::time_point::min();
@@ -91,6 +98,8 @@ class StatisticsAnalyzer {
   using FrameStatsMap = std::map<StatisticsEvent::Type, FrameStatsAggregate>;
   using PacketStatsMap = std::map<StatisticsEvent::Type, PacketStatsAggregate>;
   using LatencyStatsMap = std::map<StatisticType, LatencyStatsAggregate>;
+  using RecentLatencyMap =
+      std::map<StatisticType, std::deque<TimestampedLatency>>;
 
   using FrameInfoMap = std::map<RtpTimeTicks, FrameInfo>;
   using PacketKey = std::pair<RtpTimeTicks, uint16_t>;
@@ -105,19 +114,30 @@ class StatisticsAnalyzer {
   void AnalyzeStatistics();
 
   // Constructs a stats list, and sends it to `stats_client_`;
-  void SendStatistics();
+  void SendStatistics(Clock::time_point end_time);
 
   // Handles incoming stat events, and adds their infos to all of the proper
   // stats maps / aggregates.
-  void ProcessFrameEvents(const std::vector<FrameEvent>& frame_events);
-  void ProcessPacketEvents(const std::vector<PacketEvent>& packet_events);
-  void RecordFrameLatencies(const FrameEvent& frame_event);
-  void RecordPacketLatencies(const PacketEvent& packet_event);
+  void ProcessFrameEvents(const std::vector<FrameEvent>& frame_events,
+                          Clock::time_point analysis_time);
+  void ProcessPacketEvents(const std::vector<PacketEvent>& packet_events,
+                           Clock::time_point analysis_time);
+  void RecordFrameLatencies(const FrameEvent& frame_event,
+                            Clock::time_point analysis_time);
+  void RecordPacketLatencies(const PacketEvent& packet_event,
+                             Clock::time_point analysis_time);
   void RecordEventTimes(const StatisticsEvent& event);
   void ErasePacketInfo(const PacketEvent& packet_event);
   void AddToLatencyAggregrate(StatisticType latency_stat,
                               Clock::duration latency_delta,
                               StatisticsEvent::MediaType media_type);
+  void AddToRecentLatencyWindow(StatisticType recent_stat,
+                                Clock::duration latency_delta,
+                                StatisticsEvent::MediaType media_type,
+                                Clock::time_point analysis_time);
+  static void PruneExpiredRecentLatencies(
+      std::deque<TimestampedLatency>& latencies,
+      Clock::time_point end_time);
   void AddToHistogram(HistogramType histogram,
                       StatisticsEvent::MediaType media_type,
                       int64_t sample);
@@ -147,6 +167,14 @@ class StatisticsAnalyzer {
   void PopulateAvgLatencyStat(StatisticType stat,
                               StatisticsEvent::MediaType media_type,
                               SenderStats::StatisticsList& stats_list);
+
+  // Prunes `recent_latencies_` entries for `stat` older than the recent
+  // latency window ending at `end_time`, then populates `stat` with the
+  // average of the remaining entries.
+  void PopulateRecentLatencyStat(StatisticType stat,
+                                 StatisticsEvent::MediaType media_type,
+                                 Clock::time_point end_time,
+                                 SenderStats::StatisticsList& stats_list);
 
   void PopulateFrameBitrateStat(StatisticsEvent::Type event,
                                 StatisticType stat,
@@ -198,6 +226,12 @@ class StatisticsAnalyzer {
   // Stats that relate to the entirety of the session. For example, total late
   // frames, or time of last event.
   AVPair<SessionStats> session_stats_;
+
+  // Sliding-window latency samples, oldest first, used for kRecent*LatencyMs
+  // statistics. Entries at least kRecentLatencyWindow old are pruned on push
+  // and when statistics are constructed; recording is skipped when
+  // `stats_client_` is null.
+  AVPair<RecentLatencyMap> recent_latencies_;
 
   // Histograms.
   AVPair<SenderStats::HistogramsList> histograms_;

@@ -67,7 +67,10 @@ extern const EnumNameTable<StatisticType,
          {"NumPacketsReceived", StatisticType::kNumPacketsReceived},
          {"FirstEventTimeMs", StatisticType::kFirstEventTimeMs},
          {"LastEventTimeMs", StatisticType::kLastEventTimeMs},
-         {"NumPacketsRetransmitted", StatisticType::kNumPacketsRetransmitted}}};
+         {"NumPacketsRetransmitted", StatisticType::kNumPacketsRetransmitted},
+         {"RecentEndToEndLatencyMs", StatisticType::kRecentEndToEndLatencyMs},
+         {"RecentQueueingLatencyMs", StatisticType::kRecentQueueingLatencyMs},
+         {"RecentNetworkLatencyMs", StatisticType::kRecentNetworkLatencyMs}}};
 
 // External linkage for unit test
 extern const EnumNameTable<HistogramType,

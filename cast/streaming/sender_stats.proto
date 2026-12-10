@@ -98,6 +98,27 @@ message SenderStatistic {
 
     // Unix time in milliseconds of last event since reset.
     LAST_EVENT_TIME_MS = 18;
+
+    // Reserved for downstream packet-loss metrics.
+    reserved 19, 20;
+
+    // Number of packets that were sent again after their first send, either
+    // because the receiver NACKed them or as a kickstart. These packets are not
+    // counted in NUM_PACKETS_SENT or PACKET_TRANSMISSION_RATE_KBPS.
+    NUM_PACKETS_RETRANSMITTED = 21;
+
+    // Like AVG_END_TO_END_LATENCY_MS, but averaged only over frames whose
+    // playout was reported within a recent time window instead of the entire
+    // session.
+    RECENT_END_TO_END_LATENCY_MS = 22;
+
+    // Like AVG_QUEUEING_LATENCY_MS, but averaged only over packets sent within
+    // a recent time window instead of the entire session.
+    RECENT_QUEUEING_LATENCY_MS = 23;
+
+    // Like AVG_NETWORK_LATENCY_MS, but averaged only over packets received
+    // within a recent time window instead of the entire session.
+    RECENT_NETWORK_LATENCY_MS = 24;
   }
   optional double value = 1;
   optional StatisticType statistic_type = 2;

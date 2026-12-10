@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <numeric>
+#include <optional>
 #include <span>
 
 #include "cast/streaming/public/statistics.h"
@@ -390,10 +391,12 @@ TEST_F(StatisticsAnalyzerTest, AllFrameEvents) {
     rtp_timestamp += RtpTimeDelta::FromTicks(90);
   }
 
-  constexpr std::array<std::pair<StatisticType, double>, 7> kExpectedStats{{
+  constexpr std::array<std::pair<StatisticType, double>, 8> kExpectedStats{{
       {StatisticType::kNumLateFrames, 5},
       {StatisticType::kNumFramesCaptured, 5},
       {StatisticType::kAvgEndToEndLatencyMs, 428.8},
+      // All frames were reported within the recent window.
+      {StatisticType::kRecentEndToEndLatencyMs, 428.8},
       {StatisticType::kAvgCaptureLatencyMs, 15.4},
       {StatisticType::kAvgFrameLatencyMs, 226},
       {StatisticType::kAvgEncodeTimeMs, 21.2},
@@ -799,6 +802,168 @@ TEST_F(StatisticsAnalyzerTest, LotsOfEventsStillWorksProperly) {
 
   fake_clock_.Advance(milliseconds(kDefaultStatsAnalysisIntervalMs -
                                    (kDefaultStatIntervalMs * kNumEvents)));
+}
+
+TEST_F(StatisticsAnalyzerTest, RecentEndToEndLatencyOnlyAveragesRecentFrames) {
+  std::optional<SenderStats> last_stats;
+  EXPECT_CALL(stats_client_, OnStatisticsUpdated(_))
+      .WillRepeatedly([&](const SenderStats& stats) { last_stats = stats; });
+  analyzer_->ScheduleAnalysis();
+
+  RtpTimeTicks rtp_timestamp;
+  int frame_id = 0;
+  const auto report_frames = [&](int num_frames, milliseconds e2e_latency) {
+    for (int i = 0; i < num_frames; ++i, ++frame_id) {
+      FrameEvent capture_begin = MakeFrameEvent(frame_id, rtp_timestamp);
+      capture_begin.type = StatisticsEvent::Type::kFrameCaptureBegin;
+      FrameEvent played_out = MakeFrameEvent(frame_id, rtp_timestamp);
+      played_out.type = StatisticsEvent::Type::kFramePlayedOut;
+      played_out.timestamp += e2e_latency;
+      collector_->CollectFrameEvent(std::move(capture_begin));
+      collector_->CollectFrameEvent(std::move(played_out));
+      rtp_timestamp += RtpTimeDelta::FromTicks(90);
+    }
+  };
+  const auto run_analysis = [&] {
+    fake_clock_.Advance(milliseconds(kDefaultStatsAnalysisIntervalMs));
+  };
+
+  constexpr int kFramesPerInterval = 10;
+  report_frames(kFramesPerInterval, milliseconds(100));
+  run_analysis();
+  ASSERT_TRUE(last_stats);
+  ExpectStatEq(last_stats->video_statistics,
+               StatisticType::kAvgEndToEndLatencyMs, 100);
+  ExpectStatEq(last_stats->video_statistics,
+               StatisticType::kRecentEndToEndLatencyMs, 100);
+
+  // After 1 elevated interval (500 ms later), both the initial 100 ms batch and
+  // the new 300 ms batch remain in the 2-second window, averaging 200 ms.
+  report_frames(kFramesPerInterval, milliseconds(300));
+  run_analysis();
+  ExpectStatEq(last_stats->video_statistics,
+               StatisticType::kRecentEndToEndLatencyMs, 200);
+
+  // After 3 more elevated intervals (4 elevated intervals / 2.0 s total), the
+  // initial 100 ms batch hits the exact (end_time - 2s, end_time] boundary and
+  // is evicted, while still contributing to the session average.
+  constexpr int kElevatedIntervals = 4;
+  for (int i = 1; i < kElevatedIntervals; ++i) {
+    report_frames(kFramesPerInterval, milliseconds(300));
+    run_analysis();
+  }
+  constexpr double kExpectedSessionAverage =
+      (100.0 + 300.0 * kElevatedIntervals) / (1 + kElevatedIntervals);
+  ExpectStatEq(last_stats->video_statistics,
+               StatisticType::kAvgEndToEndLatencyMs, kExpectedSessionAverage);
+  ExpectStatEq(last_stats->video_statistics,
+               StatisticType::kRecentEndToEndLatencyMs, 300);
+
+  // After 1 empty interval, earlier elevated samples are still retained.
+  run_analysis();
+  ExpectStatEq(last_stats->video_statistics,
+               StatisticType::kRecentEndToEndLatencyMs, 300);
+
+  // Once 4 empty intervals (2.0 s) elapse with no new playout events, the
+  // window empties and the recent average returns to zero.
+  for (int i = 1; i < 4; ++i) {
+    run_analysis();
+  }
+  ExpectStatEq(last_stats->video_statistics,
+               StatisticType::kAvgEndToEndLatencyMs, kExpectedSessionAverage);
+  ExpectStatEq(last_stats->video_statistics,
+               StatisticType::kRecentEndToEndLatencyMs, 0);
+
+  // Audio and video are tracked independently.
+  ExpectStatEq(last_stats->audio_statistics,
+               StatisticType::kRecentEndToEndLatencyMs, 0);
+}
+
+TEST_F(StatisticsAnalyzerTest,
+       RecentQueueingAndNetworkLatenciesOnlyAverageRecentPackets) {
+  std::optional<SenderStats> last_stats;
+  EXPECT_CALL(stats_client_, OnStatisticsUpdated(_))
+      .WillRepeatedly([&](const SenderStats& stats) { last_stats = stats; });
+  analyzer_->ScheduleAnalysis();
+
+  RtpTimeTicks rtp_timestamp;
+  int frame_id = 0;
+  const auto report_packets = [&](int count, Clock::duration queueing_latency,
+                                  Clock::duration network_latency) {
+    for (int i = 0; i < count; ++i, ++frame_id) {
+      FrameEvent encoded = MakeFrameEvent(frame_id, rtp_timestamp);
+      encoded.type = StatisticsEvent::Type::kFrameEncoded;
+
+      PacketEvent sent = MakePacketEvent(frame_id, rtp_timestamp);
+      sent.type = StatisticsEvent::Type::kPacketSentToNetwork;
+      sent.timestamp = encoded.timestamp + queueing_latency;
+
+      PacketEvent received = MakePacketEvent(frame_id, rtp_timestamp);
+      received.type = StatisticsEvent::Type::kPacketReceived;
+      received.timestamp = sent.timestamp + network_latency;
+
+      collector_->CollectFrameEvent(std::move(encoded));
+      collector_->CollectPacketEvent(std::move(sent));
+      collector_->CollectPacketEvent(std::move(received));
+      rtp_timestamp += RtpTimeDelta::FromTicks(90);
+    }
+  };
+  const auto run_analysis = [&] {
+    fake_clock_.Advance(milliseconds(kDefaultStatsAnalysisIntervalMs));
+  };
+
+  // Initial packets have sub-millisecond queueing (0.5 ms) and 10 ms network.
+  report_packets(4, std::chrono::microseconds(500), milliseconds(10));
+  run_analysis();
+  ASSERT_TRUE(last_stats);
+  ExpectStatEq(last_stats->video_statistics,
+               StatisticType::kRecentQueueingLatencyMs, 0.5);
+  ExpectStatEq(last_stats->video_statistics,
+               StatisticType::kRecentNetworkLatencyMs, 10.0);
+
+  // After 1 elevated interval, both batches are averaged together across the
+  // 2-second sliding window.
+  report_packets(4, milliseconds(15), milliseconds(80));
+  run_analysis();
+  ExpectStatEq(last_stats->video_statistics,
+               StatisticType::kRecentQueueingLatencyMs, 7.75);
+  ExpectStatEq(last_stats->video_statistics,
+               StatisticType::kRecentNetworkLatencyMs, 45.0);
+
+  // After 3 more elevated intervals (4 elevated intervals / 2.0 s total), the
+  // initial batch is evicted at the exact 2-second boundary.
+  for (int i = 1; i < 4; ++i) {
+    report_packets(4, milliseconds(15), milliseconds(80));
+    run_analysis();
+  }
+  ExpectStatEq(last_stats->video_statistics,
+               StatisticType::kRecentQueueingLatencyMs, 15.0);
+  ExpectStatEq(last_stats->video_statistics,
+               StatisticType::kRecentNetworkLatencyMs, 80.0);
+  EXPECT_LT(last_stats->video_statistics[static_cast<size_t>(
+                StatisticType::kAvgNetworkLatencyMs)],
+            80.0);
+
+  // After 1 empty interval, elevated samples remain in the window.
+  run_analysis();
+  ExpectStatEq(last_stats->video_statistics,
+               StatisticType::kRecentQueueingLatencyMs, 15.0);
+  ExpectStatEq(last_stats->video_statistics,
+               StatisticType::kRecentNetworkLatencyMs, 80.0);
+
+  // After 4 empty intervals (2.0 s) with no packets, recent averages return to
+  // zero.
+  for (int i = 1; i < 4; ++i) {
+    run_analysis();
+  }
+  ExpectStatEq(last_stats->video_statistics,
+               StatisticType::kRecentQueueingLatencyMs, 0.0);
+  ExpectStatEq(last_stats->video_statistics,
+               StatisticType::kRecentNetworkLatencyMs, 0.0);
+  ExpectStatEq(last_stats->audio_statistics,
+               StatisticType::kRecentQueueingLatencyMs, 0.0);
+  ExpectStatEq(last_stats->audio_statistics,
+               StatisticType::kRecentNetworkLatencyMs, 0.0);
 }
 
 }  // namespace openscreen::cast
