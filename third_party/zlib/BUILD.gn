@@ -4,6 +4,16 @@
 
 config("zlib_config") {
   include_dirs = [ "src" ]
+  if (!is_win) {
+    # Upstream zconf.h only defines Z_HAVE_UNISTD_H when HAVE_UNISTD_H or
+    # _LARGEFILE64_SOURCE is set. //build/config/compiler defines
+    # _LARGEFILE64_SOURCE on non-Apple, non-Android POSIX (e.g. Linux), but not
+    # on macOS, leaving lseek/read/write/close undeclared in gz*.c (a C23 error)
+    # and z_off_t differing if defined privately. Match Chromium's public
+    # zconf.h patch with an empty definition so zconf.h's own `#define` won't
+    # trigger -Wmacro-redefined if a consumer defines HAVE_UNISTD_H.
+    defines = [ "Z_HAVE_UNISTD_H=" ]
+  }
 }
 
 config("zlib_internal_config") {
