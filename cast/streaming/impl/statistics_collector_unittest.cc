@@ -4,6 +4,7 @@
 
 #include "cast/streaming/impl/statistics_collector.h"
 
+#include <array>
 #include <vector>
 
 #include "cast/streaming/impl/statistics_common.h"
