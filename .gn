@@ -1,4 +1,5 @@
 # The location of the build configuration file.
+import("//build/dotfile_settings.gni")
 buildconfig = "//build/config/BUILDCONFIG.gn"
 script_executable = "//third_party/cpython3/host/bin/python3"
 
@@ -35,3 +36,5 @@ default_args = {
   # stays in C++20, so should openscreen.
   use_cxx23 = false
 }
+
+expand_directory_allowlist = build_dotfile_settings.expand_directory_allowlist
