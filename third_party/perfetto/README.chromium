@@ -1,7 +1,7 @@
 Name: perfetto
 URL: https://github.com/google/perfetto
 Version: N/A
-Revision: bb237d5994b4e99d669e615a60d0760f4ded44b1
+Revision: 6138cd33aeffe4a44e0d2bba6088716b7017e0a9
 License: blessing, BSD-2-Clause, BSD-3-Clause, Apache-2.0
 License File: src/LICENSE
 Security Critical: yes
