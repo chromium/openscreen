@@ -16,7 +16,9 @@ openscreen_source_set("unittests") {
     "../../testing/util",
     "../../third_party/googletest:gmock",
     "../../third_party/googletest:gtest",
+    "../../util",
     "../common:channel",
+    "../common:public",
     "../common:test_helpers",
     "../common/channel/proto:channel_proto",
     "../receiver:channel",
@@ -85,6 +87,7 @@ if (is_posix && !build_with_chromium) {
 
     deps = [
       "../../platform",
+      "../../platform:base",
       "../../platform:standalone_impl",
       "../../testing/util",
       "../../third_party/boringssl",
@@ -102,6 +105,7 @@ if (is_posix && !build_with_chromium) {
       "../streaming:common",
       "../streaming:receiver",
       "../streaming:sender",
+      "../streaming:streaming_configs",
     ]
     if (enable_rust) {
       deps += [ ":cast_e2e_rust_tests" ]
@@ -116,6 +120,7 @@ if (is_posix && !build_with_chromium) {
       "../../platform:test",
       "../../third_party/boringssl",
       "../../util",
+      "../common:certificate",
       "../common:certificate_boringssl",
       "../common:test_helpers",
       "../common/certificate/proto:certificate_proto",

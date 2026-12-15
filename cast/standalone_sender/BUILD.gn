@@ -41,16 +41,19 @@ if (!build_with_chromium) {
       "../../discovery:dnssd",
       "../../discovery:public",
       "../../platform",
+      "../../platform:base",
       "../../platform:standalone_impl",
       "../../util",
       "../common:certificate_boringssl",
+      "../common:channel",
       "../common:public",
       "../common/channel/proto:channel_proto",
       "../sender:channel",
       "../streaming:common",
+      "../streaming:data_channel",
       "../streaming:sender",
+      "../streaming:streaming_configs",
     ]
-    deps = []
 
     sources = [
       "connection_settings.h",
@@ -125,7 +128,13 @@ if (!build_with_chromium) {
     ]
     deps = [
       ":cast_sender_core",
+      "../../platform:api",
+      "../../platform:base",
+      "../../platform:standalone_impl",
       "../../third_party/getopt",
+      "../../util",
+      "../common:public",
+      "../streaming:streaming_configs",
     ]
 
     sources = [ "main.cc" ]
@@ -145,7 +154,9 @@ if (!build_with_chromium) {
     ]
     public_deps = [
       "../../platform",
+      "../../platform:base",
       "../streaming:common",
+      "../streaming:streaming_configs",
     ]
     deps = [ "../../util" ]
   }
@@ -153,6 +164,7 @@ if (!build_with_chromium) {
   openscreen_source_set("unittests") {
     testonly = true
     visibility += [ "../..:openscreen_unittests_all" ]
+    public = []
     sources = [
       "looping_file_cast_agent_unittest.cc",
       "testing/fake_sender.h",
@@ -162,17 +174,27 @@ if (!build_with_chromium) {
       ":cast_sender_core",
       ":test_helpers",
       "../../platform",
+      "../../platform:api",
       "../../platform:test",
       "../../third_party/googletest:gmock",
       "../../third_party/googletest:gtest",
+      "../../util",
+      "../common:channel",
       "../common:public",
       "../common:test_helpers",
+      "../common/channel/proto:channel_proto",
       "../streaming:common",
+      "../streaming:sender",
     ]
     if (have_external_libs && have_ffmpeg) {
       sources += [
         "looping_file_sender_unittest.cc",
         "streaming_ffmpeg_encoder_unittest.cc",
+      ]
+      deps += [
+        "../../platform:base",
+        "../standalone_common:ffmpeg_glue",
+        "../streaming:streaming_configs",
       ]
     }
   }

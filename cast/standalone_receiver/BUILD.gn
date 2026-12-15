@@ -17,26 +17,35 @@ visibility = [ "./*" ]
 
 openscreen_source_set("cast_receiver_lib") {
   testonly = true
-  public = [ "cast_service.h" ]
+  public = [
+    "cast_service.h",
+    "mirroring_application.h",
+    "simple_remoting_receiver.h",
+    "streaming_playback_controller.h",
+  ]
 
   sources = [
     "cast_service.cc",
     "mirroring_application.cc",
-    "mirroring_application.h",
     "simple_remoting_receiver.cc",
-    "simple_remoting_receiver.h",
     "streaming_playback_controller.cc",
-    "streaming_playback_controller.h",
   ]
-
-  deps = [
-    "../../discovery:dnssd",
+  public_deps = [
     "../../discovery:public",
     "../../platform:api",
+    "../../platform:base",
+    "../../util",
     "../common:public",
     "../receiver:agent",
     "../receiver:channel",
+    "../streaming:common",
+    "../streaming:data_channel",
     "../streaming:receiver",
+    "../streaming:streaming_configs",
+  ]
+  deps = [
+    "../../discovery:dnssd",
+    "../streaming:remoting_proto",
   ]
 
   if (have_ffmpeg && have_libsdl2) {
@@ -75,8 +84,11 @@ openscreen_executable("cast_receiver") {
 
   deps = [
     ":cast_receiver_lib",
+    "../../platform:api",
+    "../../platform:base",
     "../../platform:standalone_impl",
     "../../third_party/getopt",
+    "../../util",
     "../common:certificate_boringssl",
     "../common/certificate/proto:certificate_proto",
     "../receiver:channel",

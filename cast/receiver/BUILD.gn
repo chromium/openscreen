@@ -25,15 +25,15 @@ openscreen_source_set("channel") {
 
   public_deps = [
     "../../platform",
+    "../../platform:base",
     "../../third_party/boringssl",
+    "../../util",
     "../common:channel",
+    "../common:public",
     "../common/channel/proto:channel_proto",
   ]
 
-  deps = [
-    "../../util",
-    "../common:certificate",
-  ]
+  deps = [ "../common:certificate" ]
 }
 
 openscreen_source_set("agent") {
@@ -42,14 +42,12 @@ openscreen_source_set("agent") {
   sources = [ "application_agent.cc" ]
 
   public_deps = [
+    ":channel",
     "../../platform",
+    "../../platform:base",
+    "../../util",
     "../common:channel",
     "../common:public",
-  ]
-
-  deps = [
-    ":channel",
-    "../../util",
   ]
 }
 
@@ -66,6 +64,8 @@ openscreen_source_set("test_helpers") {
   ]
   deps = [
     "../../third_party/googletest:gtest",
+    "../../util",
+    "../common:public",
     "../common/channel/proto:channel_proto",
   ]
 }
@@ -86,11 +86,16 @@ openscreen_source_set("unittests") {
     ":agent",
     ":channel",
     ":test_helpers",
+    "../../platform:api",
+    "../../platform:base",
     "../../platform:test",
     "../../testing/util",
     "../../third_party/googletest:gmock",
     "../../third_party/googletest:gtest",
+    "../../util",
     "../common:channel",
+    "../common:public",
+    "../common:test_helpers",
     "../common/channel/proto:channel_proto",
   ]
 

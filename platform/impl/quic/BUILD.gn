@@ -17,12 +17,12 @@ openscreen_source_set("quic_adapters") {
     "quic_utils.cc",
   ]
 
-  public_deps = [ "../../../third_party/quiche" ]
-
-  deps = [
-    "../../../platform:api",
-    "../../../platform:base",
-    "../../../third_party/abseil",
+  public_deps = [
+    "../..:api",
+    "../..:base",
+    "../../../third_party/quiche",
     "../../../util",
   ]
+
+  deps = [ "../../../third_party/abseil" ]
 }

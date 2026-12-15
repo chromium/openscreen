@@ -23,15 +23,17 @@ openscreen_source_set("channel") {
   deps = [
     "../common:channel",
     "../common/certificate/proto:certificate_proto",
-    "../common/channel/proto:channel_proto",
   ]
 
   public_deps = [
     "../../platform",
+    "../../platform:base",
     "../../third_party/boringssl",
     "../../util",
     "../common:certificate",
     "../common:channel",
+    "../common:public",
+    "../common/channel/proto:channel_proto",
   ]
   friend = [
     ":unittests",
@@ -63,6 +65,7 @@ openscreen_source_set("sender") {
   ]
 
   friend = [ ":unittests" ]
+  deps = [ "../../platform:base" ]
 }
 
 openscreen_source_set("test_helpers") {
@@ -102,13 +105,16 @@ openscreen_source_set("unittests") {
     ":sender",
     ":test_helpers",
     "../../platform",
+    "../../platform:base",
     "../../platform:test",
     "../../testing/util",
     "../../third_party/googletest:gmock",
     "../../third_party/googletest:gtest",
     "../../util",
+    "../common:certificate",
     "../common:test_helpers",
     "../common/certificate/proto:certificate_proto",
     "../common/certificate/proto:certificate_unittest_proto",
+    "../common/channel/proto:channel_proto",
   ]
 }

@@ -123,14 +123,14 @@ if (!is_ios) {
     public = [
       "impl/logging.h",
       "impl/network_interface.h",
+      "impl/socket_handle.h",
+      "impl/socket_handle_waiter.h",
       "impl/task_runner.h",
       "impl/text_trace_logging_platform.h",
     ]
     sources = [
       "impl/network_interface.cc",
-      "impl/socket_handle.h",
       "impl/socket_handle_waiter.cc",
-      "impl/socket_handle_waiter.h",
       "impl/socket_state.h",
       "impl/stream_socket.h",
       "impl/task_runner.cc",
@@ -144,7 +144,11 @@ if (!is_ios) {
       "../util:trace_logging_config",
       ":standalone_config",
     ]
-
+    public_deps = [
+      ":api",
+      ":base",
+      "../util",
+    ]
     if (is_linux || is_chromeos || is_android) {
       sources += [ "impl/network_interface_linux.cc" ]
     } else if (is_mac) {
@@ -155,14 +159,14 @@ if (!is_ios) {
       sources += [ "impl/network_interface_mac.cc" ]
     }
 
-    deps = [
-      ":api",
-      "../third_party/boringssl",
-      "../util",
-    ]
+    deps = [ "../third_party/boringssl" ]
 
     if (is_posix) {
-      public += [ "impl/platform_client_posix.h" ]
+      public += [
+        "impl/platform_client_posix.h",
+        "impl/socket_handle_waiter_posix.h",
+        "impl/tls_data_router_posix.h",
+      ]
       sources += [
         "impl/logging_posix.cc",
         "impl/logging_test.h",
@@ -173,7 +177,6 @@ if (!is_ios) {
         "impl/socket_handle_posix.cc",
         "impl/socket_handle_posix.h",
         "impl/socket_handle_waiter_posix.cc",
-        "impl/socket_handle_waiter_posix.h",
         "impl/stream_socket_posix.cc",
         "impl/stream_socket_posix.h",
         "impl/timeval_posix.cc",
@@ -183,7 +186,6 @@ if (!is_ios) {
         "impl/tls_connection_posix.cc",
         "impl/tls_connection_posix.h",
         "impl/tls_data_router_posix.cc",
-        "impl/tls_data_router_posix.h",
         "impl/udp_socket_posix.cc",
         "impl/udp_socket_posix.h",
         "impl/udp_socket_reader_posix.cc",
@@ -210,7 +212,11 @@ if (!is_ios) {
     if (use_perfetto) {
       public += [ "impl/perfetto_trace_logging_platform.h" ]
       sources += [ "impl/perfetto_trace_logging_platform.cc" ]
-      deps += [ "../third_party/perfetto" ]
+      deps += [
+        "../third_party/perfetto",
+        "../third_party/perfetto/src/include/perfetto/tracing",
+        "../third_party/perfetto/src/include/perfetto/tracing/core",
+      ]
     }
 
     friend = [ ":unittests" ]
@@ -264,13 +270,11 @@ openscreen_source_set("test") {
   public_deps = [
     ":api",
     ":base",
-  ]
-
-  deps = [
-    ":platform",
     "../third_party/googletest:gmock",
     "../util",
   ]
+
+  deps = [ ":platform" ]
 }
 
 openscreen_source_set("unittests") {
@@ -289,6 +293,7 @@ openscreen_source_set("unittests") {
   ]
 
   deps = [
+    ":base",
     ":platform",
     ":test",
     "../testing/util",
@@ -312,6 +317,7 @@ openscreen_source_set("unittests") {
     sources += [ "impl/task_runner_unittest.cc" ]
 
     if (is_posix) {
+      deps += [ ":logging" ]
       sources += [
         "impl/logging_unittest.cc",
         "impl/platform_client_posix_unittest.cc",

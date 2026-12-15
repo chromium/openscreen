@@ -20,10 +20,11 @@ if (!is_win) {
       "service_info.cc",
       "service_listener.cc",
     ]
-
-    deps = [
-      "../../platform",
+    public_deps = [
+      "../../platform:api",
+      "../../platform:base",
       "../../util",
     ]
+    deps = [ "../../platform" ]
   }
 }

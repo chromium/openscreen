@@ -25,7 +25,13 @@ if (build_with_chromium) {
   }
 
   source_set("googleurl") {
-    sources = googleurl_sources
+    # Open Screen uses //build/build_config.h rather than googleurl's polyfill.
+    # Omit these headers so GN doesn't attribute #include "build/build_config.h"
+    # in quiche dependents to //third_party/googleurl.
+    sources = googleurl_sources - [
+                "src/build/build_config.h",
+                "src/build/buildflag.h",
+              ]
     if (is_win) {
       sources += googleurl_sources_win
     } else if (is_posix) {

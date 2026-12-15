@@ -75,15 +75,20 @@ openscreen_source_set("streaming_configs") {
   ]
 
   # resolution.h uses json::Value (and SimpleFraction).
-  public_deps = [ "../../util" ]
-
-  deps = [ "../../platform:base" ]
+  public_deps = [
+    "../../platform:base",
+    "../../util",
+  ]
 }
 
 openscreen_source_set("common") {
   # Used by multiple targets in Chromium.
   visibility += [ "*" ]
   public = [
+    "impl/expanded_value_base.h",  # Included by public/frame_id.h.
+    "impl/rtp_defines.h",  # Included by public/offer_messages.h.
+    "impl/statistics_collector.h",  # Included by public/environment.h.
+    "impl/statistics_common.h",  # Included via impl/statistics_collector.h.
     "public/answer_messages.h",
     "public/capture_recommendations.h",
     "public/encoded_frame.h",
@@ -103,7 +108,6 @@ openscreen_source_set("common") {
   sources = [
     "impl/clock_drift_smoother.cc",
     "impl/clock_drift_smoother.h",
-    "impl/expanded_value_base.h",
     "impl/frame_crypto.cc",
     "impl/frame_crypto.h",
     "impl/message_constants.h",
@@ -116,11 +120,8 @@ openscreen_source_set("common") {
     "impl/rtcp_session.cc",
     "impl/rtcp_session.h",
     "impl/rtp_defines.cc",
-    "impl/rtp_defines.h",
     "impl/statistics_collector.cc",
-    "impl/statistics_collector.h",
     "impl/statistics_common.cc",
-    "impl/statistics_common.h",
     "impl/statistics_dispatcher.cc",
     "impl/statistics_dispatcher.h",
     "public/answer_messages.cc",
@@ -142,16 +143,16 @@ openscreen_source_set("common") {
     ":input_proto",
     ":remoting_proto",
     ":streaming_configs",
+    "../../platform:api",
+    "../../platform:base",
     "../../third_party/boringssl",
+    "../../util",
     "../common:channel",
     "../common:public",
     "../common/certificate/proto:certificate_proto",
   ]
 
-  deps = [
-    "../../platform",
-    "../../util",
-  ]
+  deps = [ "../../platform" ]
   if (use_rust_rtp_parser) {
     deps += [ ":rtp_rust" ]
   }
@@ -180,7 +181,10 @@ openscreen_source_set("data_channel") {
     "impl/data_session_base.cc",
     "impl/data_session_base.h",
   ]
-  public_deps = [ "../../platform:api" ]
+  public_deps = [
+    "../../platform:api",
+    "../../platform:base",
+  ]
   deps = [
     "../../platform",
     "../../util",
@@ -197,6 +201,8 @@ openscreen_source_set("receiver") {
   # Chromium.
   visibility += [ "*" ]
   public = [
+    "impl/receiver_data_session.h",  # Included by public/receiver_session.h.
+    "impl/receiver_packet_router.h",  # Included by public/receiver_session.h.
     "public/receiver.h",
     "public/receiver_constraints.h",
     "public/receiver_session.h",
@@ -209,11 +215,9 @@ openscreen_source_set("receiver") {
     "impl/packet_receive_stats_tracker.cc",
     "impl/packet_receive_stats_tracker.h",
     "impl/receiver_data_session.cc",
-    "impl/receiver_data_session.h",
     "impl/receiver_impl.cc",
     "impl/receiver_impl.h",
     "impl/receiver_packet_router.cc",
-    "impl/receiver_packet_router.h",
     "impl/rtp_packet_parser.cc",
     "impl/rtp_packet_parser.h",
     "impl/sender_report_parser.cc",
@@ -226,11 +230,17 @@ openscreen_source_set("receiver") {
   public_deps = [
     ":common",
     ":data_channel",
+    ":input_proto",
+    ":streaming_configs",
+    "../../platform:api",
+    "../../platform:base",
+    "../../util",
+    "../common:public",
   ]
 
   deps = [
     "../../platform",
-    "../../util",
+    "../common:channel",
   ]
   if (use_rust_rtp_parser) {
     deps += [ ":rtp_rust" ]
@@ -247,7 +257,11 @@ openscreen_source_set("sender") {
   # Used by //components/mirroring and //media/cast in Chromium.
   visibility += [ "*" ]
   public = [
+    "impl/bandwidth_estimator.h",  # Included by sender_packet_router.h.
+    "impl/clock_offset_estimator.h",  # Included via impl/statistics_analyzer.h.
     "impl/compound_rtcp_parser.h",  # For use in tests only.
+    "impl/sender_data_session.h",  # Included by public/sender_session.h.
+    "impl/statistics_analyzer.h",  # Included by public/sender_session.h.
     "public/sender.h",
     "public/sender_session.h",
     "public/statistics.h",
@@ -256,21 +270,17 @@ openscreen_source_set("sender") {
   ]
   sources = [
     "impl/bandwidth_estimator.cc",
-    "impl/bandwidth_estimator.h",
-    "impl/clock_offset_estimator.h",
     "impl/clock_offset_estimator_impl.cc",
     "impl/clock_offset_estimator_impl.h",
     "impl/compound_rtcp_parser.cc",
     "impl/rtp_packetizer.cc",
     "impl/rtp_packetizer.h",
     "impl/sender_data_session.cc",
-    "impl/sender_data_session.h",
     "impl/sender_impl.cc",
     "impl/sender_impl.h",
     "impl/sender_report_builder.cc",
     "impl/sender_report_builder.h",
     "impl/statistics_analyzer.cc",
-    "impl/statistics_analyzer.h",
     "public/sender.cc",
     "public/sender_session.cc",
     "public/statistics.cc",
@@ -280,12 +290,15 @@ openscreen_source_set("sender") {
   public_deps = [
     ":common",
     ":data_channel",
+    ":input_proto",
+    ":streaming_configs",
+    "../../platform:api",
+    "../../platform:base",
+    "../../util",
+    "../common:public",
   ]
 
-  deps = [
-    "../../platform",
-    "../../util",
-  ]
+  deps = [ "../../platform" ]
   if (use_rust_rtp_parser) {
     deps += [ ":rtp_rust" ]
   }
@@ -312,6 +325,9 @@ openscreen_source_set("testing") {
 
   deps = [
     ":sender",
+    ":streaming_configs",
+    "../../platform:api",
+    "../../platform:base",
     "../../platform:test",
     "../../third_party/googletest:gmock",
     "../../third_party/googletest:gtest",
@@ -373,9 +389,14 @@ openscreen_source_set("unittests") {
 
   deps = [
     ":data_channel",
+    ":input_proto",
     ":receiver",
+    ":remoting_proto",
     ":sender",
+    ":streaming_configs",
     ":testing",
+    "../../platform:api",
+    "../../platform:base",
     "../../platform:test",
     "../../testing/util",
     "../../third_party/googletest:gmock",
@@ -396,7 +417,11 @@ openscreen_fuzzer_test("compound_rtcp_parser_fuzzer") {
   public = []
   sources = [ "impl/compound_rtcp_parser_fuzzer.cc" ]
 
-  deps = [ ":sender" ]
+  deps = [
+    ":common",
+    ":sender",
+    "../../platform:base",
+  ]
 
   seed_corpus = "compound_rtcp_parser_fuzzer_seeds"
 
@@ -408,7 +433,10 @@ openscreen_fuzzer_test("rtp_packet_parser_fuzzer") {
   public = []
   sources = [ "impl/rtp_packet_parser_fuzzer.cc" ]
 
-  deps = [ ":receiver" ]
+  deps = [
+    ":receiver",
+    "../../platform:base",
+  ]
 
   seed_corpus = "rtp_packet_parser_fuzzer_seeds"
 
@@ -420,7 +448,11 @@ openscreen_fuzzer_test("sender_report_parser_fuzzer") {
   public = []
   sources = [ "impl/sender_report_parser_fuzzer.cc" ]
 
-  deps = [ ":receiver" ]
+  deps = [
+    ":receiver",
+    "../../platform:api",
+    "../../platform:base",
+  ]
 
   seed_corpus = "sender_report_parser_fuzzer_seeds"
 
