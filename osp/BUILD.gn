@@ -45,6 +45,7 @@ if (!is_win) {
           "unittests/codec.rs",
           "unittests/lib.rs",
           "unittests/messages.rs",
+          "unittests/streaming_messages.rs",
         ]
         deps = [
           ":osp",

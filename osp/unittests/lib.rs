@@ -6,3 +6,4 @@
 
 mod codec;
 mod messages;
+mod streaming_messages;

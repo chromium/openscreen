@@ -13,10 +13,14 @@ if (!is_win && enable_rust) {
     crate_root = "lib.rs"
     sources = [
       "agent.rs",
+      "capabilities.rs",
       "codec.rs",
       "common.rs",
+      "frames.rs",
       "framing.rs",
+      "offers.rs",
       "presentation.rs",
+      "remote_playback.rs",
       crate_root,
     ]
     deps = [ "//third_party/rust/bitflags/v2:lib" ]

@@ -1,0 +1,179 @@
+; Open Screen Library extensions to the W3C Open Screen Protocol messages in
+; osp_messages.cddl.
+;
+; The extensions carry what HDR and multi-track remoting need beyond the
+; normative schema: colour descriptions, codec setup buffers, still images
+; sent as data frames, and display capabilities. Each extension is an optional
+; map key of 100 or higher in an existing message, so agents that do not
+; implement an extension skip it as an unknown key. Keys below 100 stay
+; reserved for the W3C specification.
+;
+; The rules below repeat only the extended maps. Each rule is the normative
+; definition from osp_messages.cddl plus the extension keys, so this file
+; replaces those rules rather than being concatenated with that file.
+
+streaming-capabilities = {
+  0: [* receive-audio-capability] ; receive-audio
+  1: [* receive-video-capability] ; receive-video
+  2: [* receive-data-capability] ; receive-data
+  ? 100: display-capability ; display
+}
+
+; What the attached display can show on the video plane. A receiver may decode
+; HDR video but drive an SDR panel, and devices whose UI/compositor plane
+; lacks HDR headroom should only advertise HDR still image types in receive-data
+; when the compositor can render HDR stills; otherwise a sender tone-maps
+; stills itself.
+display-capability = {
+  ? 0: video-resolution ; max-resolution
+  ? 1: ratio ; max-refresh-rate
+  ? 2: [* video-hdr-format] ; hdr-formats
+}
+
+; `codec-name` carries an RFC 6381 / WebCodecs codec string (for example
+; "hvc1.2.4.L153.B0", "dvh1.08.06", "mp4a.40.2", or "opus") rather than a bare
+; MIME type so profile, level, and audio codecs negotiate unambiguously.
+audio-encoding-offer = {
+  0: uint ; encoding-id
+  1: text ; codec-name
+  2: uint ; time-scale
+  ? 3: uint ; default-duration
+  ? 100: [* bytes] ; codec-config
+  ; Separate from key 2 (time-scale) because frame timestamps may use a fixed
+  ; clock such as 1,000,000 (microseconds) or Opus's 48 kHz clock regardless
+  ; of output sample rate.
+  ? 101: uint ; sample-rate
+  ? 102: uint ; channel-count
+}
+
+video-encoding-offer = {
+  0: uint ; encoding-id
+  1: text ; codec-name
+  2: uint ; time-scale
+  ? 3: uint ; default-duration
+  ? 4: video-rotation ; default-rotation
+  ? 100: video-resolution ; resolution
+  ? 101: [* bytes] ; codec-config
+  ? 102: ratio ; frame-rate
+  ? 103: bitstream-format ; bitstream-format
+  ? 104: color-info ; color
+}
+
+data-encoding-offer = {
+  0: uint ; encoding-id
+  1: text ; data-type-name
+  2: uint ; time-scale
+  ? 3: uint ; default-duration
+  ? 100: video-resolution ; resolution
+  ? 101: video-rotation ; rotation
+  ? 102: uint ; max-frame-bytes
+}
+
+; Codec setup buffers are listed in the order a decoder consumes them, for
+; example [VPS, SPS, PPS] for HEVC or the three Opus header buffers.
+
+; Omit key 103 (bitstream-format) for codecs with a single standard framing
+; (such as AV1 or VP9). Unrecognized wire values decode as `unknown` for
+; forward compatibility.
+bitstream-format = &(
+  unknown: 0
+  annex-b: 1
+  length-prefixed: 2
+)
+
+; Colour description using ITU-T H.273 code points.
+color-info = {
+  ? 0: uint ; color-primaries
+  ? 1: uint ; transfer-characteristics
+  ? 2: uint ; matrix-coefficients
+  ? 3: bool ; full-range
+  ? 4: mastering-display ; mastering-display
+  ? 5: content-light-level ; content-light-level
+}
+
+; SMPTE ST 2086. Chromaticity coordinates are in units of 0.00002 and
+; luminance in units of 0.0001 cd/m^2.
+mastering-display = {
+  0: chromaticity ; red
+  1: chromaticity ; green
+  2: chromaticity ; blue
+  3: chromaticity ; white-point
+  4: uint ; max-luminance
+  5: uint ; min-luminance
+}
+
+chromaticity = [
+  x: uint
+  y: uint
+]
+
+; CTA-861.3, in cd/m^2.
+content-light-level = {
+  0: uint ; max-content-light-level
+  1: uint ; max-frame-average-light-level
+}
+
+remote-playback-controls = {
+  ? 0: remote-playback-source ; source
+  ? 1: &(
+    none: 0
+    metadata: 1
+    auto: 2
+  ) ; preload
+  ? 2: bool ; loop
+  ? 3: bool ; paused
+  ? 4: bool ; muted
+  ? 5: float64 ; volume
+  ? 6: media-timeline ; seek
+  ? 7: media-timeline ; fast-seek
+  ? 8: float64 ; playback-rate
+  ? 9: text ; poster
+  ? 10: [* text] ; enabled-audio-track-ids
+  ? 11: text ; selected-video-track-id
+  ? 12: [* added-text-track] ; added-text-tracks
+  ? 13: [* changed-text-track] ; changed-text-tracks
+  ; Sequence number of the data-frame to show. Other data frames stay
+  ; buffered, so a controller can prefetch neighbouring images.
+  ? 100: uint ; presented-data-frame
+  ; Tone-map HDR content to SDR before display.
+  ? 101: bool ; force-sdr
+  ? 102: microseconds ; target-buffer
+}
+
+video-frame = {
+  0: uint ; encoding-id
+  1: uint ; sequence-number
+  ? 2: [* int] ; depends-on
+  3: uint ; start-time
+  ? 4: uint ; duration
+  5: bytes ; payload
+  ? 6: uint ; video-rotation
+  ? 7: media-sync-time ; sync-time
+  ; Per-frame dynamic HDR metadata as an ITU-T T.35 payload, for example
+  ; SMPTE ST 2094-40 (HDR10+).
+  ? 100: bytes ; hdr-dynamic-metadata
+}
+
+data-frame = {
+  0: uint ; encoding-id
+  ? 1: uint ; sequence-number
+  ? 2: uint ; start-time
+  ? 3: uint ; duration
+  4: bytes ; payload
+  ? 5: media-sync-time ; sync-time
+  ; Per-frame display rotation using `video-rotation` code points. Overrides
+  ; data-encoding-offer key 101; when both are omitted, receivers follow
+  ; embedded image metadata such as EXIF orientation.
+  ? 100: video-rotation ; rotation
+}
+
+receiver-stats-video = {
+  0: uint ; encoding-id
+  ? 1: uint ; cumulative-decoded-frames
+  ? 2: uint ; cumulative-lost-frames
+  ? 3: microseconds ; cumulative-buffer-delay
+  ? 4: microseconds ; cumulative-decode-delay
+  ? 5: streaming-buffer-status ; remote-buffer-status
+  ? 100: bool ; keyframe-needed
+  ? 101: microseconds ; target-playout-delay
+}

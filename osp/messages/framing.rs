@@ -11,98 +11,178 @@ use osp_cbor::{CborError, CborReader, CborWriter};
 use osp_varuint::{decode_varuint, encode_varuint, MessageType, VarUintError};
 
 use crate::agent::{self, AgentInfo, AuthSpake2PskStatus, AuthStatusResult};
+use crate::capabilities::{self, StreamingCapabilities};
 use crate::common::OspResult;
+use crate::frames::{
+    self, AudioFrame, DataFrame, ReceiverStatsAudio, ReceiverStatsVideo, VideoFrame,
+};
+use crate::offers::{self, StreamingSessionStartParams, StreamingSessionStartResponseParams};
 use crate::presentation::{self, ConnectionMessage, UrlAvailability};
+use crate::remote_playback::{
+    self, RemotePlaybackControls, RemotePlaybackSource, RemotePlaybackState,
+};
 
 /// Default per-stream demuxer buffer limit (4 MiB, accommodating 4K IDR
 /// bursts).
 pub const DEFAULT_MAX_STREAM_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
-/// Top-level decoded W3C Open Screen Protocol wire message.
-#[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
-pub enum OspMessage {
-    AgentInfoRequest {
-        request_id: u64,
-    },
-    AgentInfoResponse {
-        request_id: u64,
-        agent_info: AgentInfo,
-    },
-    AuthSpake2Handshake {
-        initiation_token: Option<String>,
-        psk_status: AuthSpake2PskStatus,
-        public_value: Vec<u8>,
-    },
-    AuthSpake2Confirmation {
-        confirmation_value: Vec<u8>,
-    },
-    AuthStatus {
-        result: AuthStatusResult,
-    },
-    PresentationUrlAvailabilityRequest {
-        request_id: u64,
-        urls: Vec<String>,
-        watch_duration_us: u64,
-        watch_id: u64,
-    },
-    PresentationUrlAvailabilityResponse {
-        request_id: u64,
-        availabilities: Vec<UrlAvailability>,
-    },
-    PresentationStartRequest {
-        request_id: u64,
-        presentation_id: String,
-        url: String,
-    },
-    PresentationStartResponse {
-        request_id: u64,
-        result: OspResult,
-        connection_id: u64,
-    },
-    PresentationConnectionMessage {
-        connection_id: u64,
-        message: ConnectionMessage,
-    },
-    PresentationTerminationRequest {
-        request_id: u64,
-        presentation_id: String,
-        reason: u64,
-    },
-    PresentationTerminationResponse {
-        request_id: u64,
-        result: OspResult,
-    },
-}
+/// Defines `OspMessage` and its `message_type()` mapping from a single list of
+/// variants so each variant stays bound to the matching `MessageType`.
+macro_rules! define_osp_messages {
+    (
+        $(#[$meta:meta])*
+        $vis:vis enum $name:ident {
+            $( $variant:ident $body:tt ),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        $vis enum $name {
+            $( $variant $body, )*
+        }
 
-impl OspMessage {
-    /// Returns the wire `MessageType` discriminant for this message.
-    #[must_use]
-    pub fn message_type(&self) -> MessageType {
-        match self {
-            Self::AgentInfoRequest { .. } => MessageType::AgentInfoRequest,
-            Self::AgentInfoResponse { .. } => MessageType::AgentInfoResponse,
-            Self::AuthSpake2Handshake { .. } => MessageType::AuthSpake2Handshake,
-            Self::AuthSpake2Confirmation { .. } => MessageType::AuthSpake2Confirmation,
-            Self::AuthStatus { .. } => MessageType::AuthStatus,
-            Self::PresentationUrlAvailabilityRequest { .. } => {
-                MessageType::PresentationUrlAvailabilityRequest
-            }
-            Self::PresentationUrlAvailabilityResponse { .. } => {
-                MessageType::PresentationUrlAvailabilityResponse
-            }
-            Self::PresentationStartRequest { .. } => MessageType::PresentationStartRequest,
-            Self::PresentationStartResponse { .. } => MessageType::PresentationStartResponse,
-            Self::PresentationConnectionMessage { .. } => {
-                MessageType::PresentationConnectionMessage
-            }
-            Self::PresentationTerminationRequest { .. } => {
-                MessageType::PresentationTerminationRequest
-            }
-            Self::PresentationTerminationResponse { .. } => {
-                MessageType::PresentationTerminationResponse
+        impl $name {
+            /// Returns the wire `MessageType` discriminant for this message.
+            #[must_use]
+            pub fn message_type(&self) -> MessageType {
+                define_osp_messages!(@match self [] $( $variant $body )*)
             }
         }
+    };
+    (@match $self:ident [ $($arms:tt)* ]) => {
+        match $self {
+            $($arms)*
+        }
+    };
+    (@match $self:ident [ $($arms:tt)* ] $variant:ident { $($fields:tt)* } $($rest:tt)*) => {
+        define_osp_messages!(@match $self [ $($arms)* Self::$variant { .. } => MessageType::$variant, ] $($rest)*)
+    };
+    (@match $self:ident [ $($arms:tt)* ] $variant:ident ( $($fields:tt)* ) $($rest:tt)*) => {
+        define_osp_messages!(@match $self [ $($arms)* Self::$variant(..) => MessageType::$variant, ] $($rest)*)
+    };
+}
+
+define_osp_messages! {
+    /// Top-level decoded W3C Open Screen Protocol wire message.
+    #[derive(Debug, Clone, PartialEq)]
+    #[non_exhaustive]
+    pub enum OspMessage {
+        AgentInfoRequest {
+            request_id: u64,
+        },
+        AgentInfoResponse {
+            request_id: u64,
+            agent_info: AgentInfo,
+        },
+        AuthSpake2Handshake {
+            initiation_token: Option<String>,
+            psk_status: AuthSpake2PskStatus,
+            public_value: Vec<u8>,
+        },
+        AuthSpake2Confirmation {
+            confirmation_value: Vec<u8>,
+        },
+        AuthStatus {
+            result: AuthStatusResult,
+        },
+        PresentationUrlAvailabilityRequest {
+            request_id: u64,
+            urls: Vec<String>,
+            watch_duration_us: u64,
+            watch_id: u64,
+        },
+        PresentationUrlAvailabilityResponse {
+            request_id: u64,
+            availabilities: Vec<UrlAvailability>,
+        },
+        PresentationStartRequest {
+            request_id: u64,
+            presentation_id: String,
+            url: String,
+        },
+        PresentationStartResponse {
+            request_id: u64,
+            result: OspResult,
+            connection_id: u64,
+        },
+        PresentationConnectionMessage {
+            connection_id: u64,
+            message: ConnectionMessage,
+        },
+        PresentationTerminationRequest {
+            request_id: u64,
+            presentation_id: String,
+            reason: u64,
+        },
+        PresentationTerminationResponse {
+            request_id: u64,
+            result: OspResult,
+        },
+        StreamingCapabilitiesRequest {
+            request_id: u64,
+        },
+        StreamingCapabilitiesResponse {
+            request_id: u64,
+            capabilities: StreamingCapabilities,
+        },
+        RemotePlaybackStartRequest {
+            request_id: u64,
+            remote_playback_id: u64,
+            sources: Vec<RemotePlaybackSource>,
+            controls: Option<RemotePlaybackControls>,
+            remoting: Option<StreamingSessionStartParams>,
+        },
+        RemotePlaybackStartResponse {
+            request_id: u64,
+            state: Option<RemotePlaybackState>,
+            remoting: Option<StreamingSessionStartResponseParams>,
+        },
+        RemotePlaybackModifyRequest {
+            request_id: u64,
+            remote_playback_id: u64,
+            controls: RemotePlaybackControls,
+        },
+        RemotePlaybackModifyResponse {
+            request_id: u64,
+            result: OspResult,
+            state: Option<RemotePlaybackState>,
+        },
+        RemotePlaybackStateEvent {
+            remote_playback_id: u64,
+            state: RemotePlaybackState,
+        },
+        RemotePlaybackTerminationRequest {
+            request_id: u64,
+            remote_playback_id: u64,
+            reason: u64,
+        },
+        RemotePlaybackTerminationResponse {
+            request_id: u64,
+            result: OspResult,
+        },
+        StreamingSessionStartRequest {
+            request_id: u64,
+            params: StreamingSessionStartParams,
+        },
+        StreamingSessionStartResponse {
+            request_id: u64,
+            params: StreamingSessionStartResponseParams,
+        },
+        StreamingSessionTerminateRequest {
+            request_id: u64,
+            streaming_session_id: u64,
+        },
+        StreamingSessionTerminateResponse {
+            request_id: u64,
+        },
+        StreamingSessionReceiverStatsEvent {
+            streaming_session_id: u64,
+            system_time_us: u64,
+            audio: Vec<ReceiverStatsAudio>,
+            video: Vec<ReceiverStatsVideo>,
+        },
+        AudioFrame(AudioFrame),
+        VideoFrame(VideoFrame),
+        DataFrame(DataFrame),
     }
 }
 
@@ -138,6 +218,10 @@ pub fn decode_framed_message(input: &[u8]) -> Result<(OspMessage, usize), CborEr
 enum MessageArea {
     Agent,
     Presentation,
+    Capabilities,
+    Offers,
+    RemotePlayback,
+    Frames,
 }
 
 fn message_area(msg_type: MessageType) -> Option<MessageArea> {
@@ -154,6 +238,24 @@ fn message_area(msg_type: MessageType) -> Option<MessageArea> {
         | MessageType::PresentationConnectionMessage
         | MessageType::PresentationTerminationRequest
         | MessageType::PresentationTerminationResponse => Some(MessageArea::Presentation),
+        MessageType::StreamingCapabilitiesRequest | MessageType::StreamingCapabilitiesResponse => {
+            Some(MessageArea::Capabilities)
+        }
+        MessageType::StreamingSessionStartRequest
+        | MessageType::StreamingSessionStartResponse
+        | MessageType::StreamingSessionTerminateRequest
+        | MessageType::StreamingSessionTerminateResponse => Some(MessageArea::Offers),
+        MessageType::RemotePlaybackStartRequest
+        | MessageType::RemotePlaybackStartResponse
+        | MessageType::RemotePlaybackModifyRequest
+        | MessageType::RemotePlaybackModifyResponse
+        | MessageType::RemotePlaybackStateEvent
+        | MessageType::RemotePlaybackTerminationRequest
+        | MessageType::RemotePlaybackTerminationResponse => Some(MessageArea::RemotePlayback),
+        MessageType::AudioFrame
+        | MessageType::VideoFrame
+        | MessageType::DataFrame
+        | MessageType::StreamingSessionReceiverStatsEvent => Some(MessageArea::Frames),
         _ => None,
     }
 }
@@ -162,6 +264,10 @@ fn encode_cbor_payload(msg: &OspMessage, w: &mut CborWriter) -> Result<(), CborE
     match message_area(msg.message_type()) {
         Some(MessageArea::Agent) => agent::encode(msg, w),
         Some(MessageArea::Presentation) => presentation::encode(msg, w),
+        Some(MessageArea::Capabilities) => capabilities::encode(msg, w),
+        Some(MessageArea::Offers) => offers::encode(msg, w),
+        Some(MessageArea::RemotePlayback) => remote_playback::encode(msg, w),
+        Some(MessageArea::Frames) => frames::encode(msg, w),
         None => Err(CborError::Malformed),
     }
 }
@@ -173,6 +279,10 @@ fn decode_cbor_payload(
     match message_area(msg_type) {
         Some(MessageArea::Agent) => agent::decode(msg_type, r),
         Some(MessageArea::Presentation) => presentation::decode(msg_type, r),
+        Some(MessageArea::Capabilities) => capabilities::decode(msg_type, r),
+        Some(MessageArea::Offers) => offers::decode(msg_type, r),
+        Some(MessageArea::RemotePlayback) => remote_playback::decode(msg_type, r),
+        Some(MessageArea::Frames) => frames::decode(msg_type, r),
         None => Err(VarUintError::UnknownMessageType(msg_type as u64).into()),
     }
 }
