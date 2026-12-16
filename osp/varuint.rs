@@ -120,16 +120,19 @@ declare_message_type! {
 /// `VarUintError::Overflow` and leaves `out` unchanged if `value` is above
 /// `MAX_VARUINT`.
 pub fn encode_varuint(value: u64, out: &mut Vec<u8>) -> Result<usize, VarUintError> {
+    // Each branch's range check guarantees that the tagged value fits in the
+    // low 1, 2, or 4 bytes, so those bytes are taken from the 8-byte big-endian
+    // representation instead of narrowing with `as`.
     if value <= 63 {
-        out.push(value as u8);
+        out.extend_from_slice(&value.to_be_bytes()[7..]);
         Ok(1)
     } else if value <= 16_383 {
-        let tagged = (value as u16) | (0b01 << 14);
-        out.extend_from_slice(&tagged.to_be_bytes());
+        let tagged = value | (0b01 << 14);
+        out.extend_from_slice(&tagged.to_be_bytes()[6..]);
         Ok(2)
     } else if value <= 1_073_741_823 {
-        let tagged = (value as u32) | (0b10 << 30);
-        out.extend_from_slice(&tagged.to_be_bytes());
+        let tagged = value | (0b10 << 30);
+        out.extend_from_slice(&tagged.to_be_bytes()[4..]);
         Ok(4)
     } else if value <= MAX_VARUINT {
         let tagged = value | (0b11 << 62);

@@ -267,10 +267,9 @@ impl<'de, 'a, 'b> Visitor<'de> for JsonVisitor<'a, 'b> {
     where
         E: de::Error,
     {
-        if v <= i64::MAX as u64 {
-            self.builder.as_mut().set_i64(v as i64);
-        } else {
-            self.builder.as_mut().set_u64(v);
+        match i64::try_from(v) {
+            Ok(v) => self.builder.as_mut().set_i64(v),
+            Err(_) => self.builder.as_mut().set_u64(v),
         }
         Ok(())
     }

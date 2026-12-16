@@ -344,7 +344,12 @@ impl<'a> CborReader<'a> {
                     if arg > MAX_EXACT_F64_INT {
                         return Err(CborError::Malformed);
                     }
-                    Ok(arg as f64)
+                    #[allow(
+                        clippy::cast_precision_loss,
+                        reason = "`arg <= 2^53`, so this conversion is exact"
+                    )]
+                    let value = arg as f64;
+                    Ok(value)
                 }
                 (MajorType::Negative, _) => {
                     // CBOR major type 1 encodes `-1 - n`.
@@ -352,7 +357,12 @@ impl<'a> CborReader<'a> {
                     if arg >= MAX_EXACT_F64_INT {
                         return Err(CborError::Malformed);
                     }
-                    Ok(-1.0 - arg as f64)
+                    #[allow(
+                        clippy::cast_precision_loss,
+                        reason = "`arg < 2^53`, so this conversion is exact"
+                    )]
+                    let magnitude = arg as f64;
+                    Ok(-1.0 - magnitude)
                 }
                 (MajorType::SimpleOrFloat, ADDL_INFO_2_BYTES) => {
                     Ok(f16_to_f64(u16::from_be_bytes(*r.take_n()?)))

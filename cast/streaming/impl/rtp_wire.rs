@@ -403,10 +403,15 @@ fn parse_single_report_block(reader: &mut Reader<'_>) -> Option<ffi::WireRtcpRep
     let last_status_report_id = reader.read_u32_be()?;
     let delay_since_last_report_ticks = reader.read_u32_be()?;
 
+    // The second word packs an 8-bit fraction lost followed by a 24-bit
+    // cumulative packets lost count (RFC 3550, Section 6.4.1). Both are read as
+    // unsigned values, so they always fit in an `i32`.
+    let [fraction_lost, lost_hi, lost_mid, lost_lo] = second_word.to_be_bytes();
+
     Some(ffi::WireRtcpReportBlock {
         ssrc,
-        packet_fraction_lost_numerator: (second_word >> 24) as i32,
-        cumulative_packets_lost: (second_word & 0x00FF_FFFF) as i32,
+        packet_fraction_lost_numerator: i32::from(fraction_lost),
+        cumulative_packets_lost: i32::from_be_bytes([0, lost_hi, lost_mid, lost_lo]),
         extended_high_sequence_number,
         jitter_ticks,
         last_status_report_id,
