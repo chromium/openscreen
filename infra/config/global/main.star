@@ -219,9 +219,9 @@ luci.bucket(
     name = "ci.shadow",
     shadows = "ci",
     constraints = luci.bucket_constraints(
-        pools = ["luci.flex.ci"],
+        pools = ["luci.flex.try"],
         service_accounts = [
-            "openscreen-ci-builder@chops-service-accounts.iam.gserviceaccount.com",
+            "openscreen-try-builder@chops-service-accounts.iam.gserviceaccount.com",
         ],
     ),
     bindings = [
@@ -230,7 +230,7 @@ luci.bucket(
             roles = "role/buildbucket.creator",
             groups = [
                 "mdb/chrome-build-access-sphinx",
-                "project-openscreen-tryjob-access",
+                "project-openscreen-committers",
             ],
         ),
         # Allow led runs in ci.shadow to create ResultDB invocations for
@@ -238,10 +238,7 @@ luci.bucket(
         # shadow builds).
         luci.binding(
             roles = "role/resultdb.invocationCreator",
-            users = [
-                "openscreen-ci-builder@chops-service-accounts.iam.gserviceaccount.com",
-                "openscreen-try-builder@chops-service-accounts.iam.gserviceaccount.com",
-            ],
+            users = "openscreen-try-builder@chops-service-accounts.iam.gserviceaccount.com",
         ),
     ],
     dynamic = True,
@@ -430,12 +427,18 @@ def builder(builder_type, name, os, cpu, properties):
         caches.append(swarming.cache("osx_sdk"))
 
     triggers = None
+    shadow_service_account = None
+    shadow_pool = None
+    shadow_properties = None
     if builder_type == "ci":
         triggers = [
             (
                 "chromium-trigger" if recipe_id == "chromium" else "main-gitiles-trigger"
             ),
         ]
+        shadow_service_account = "openscreen-try-builder@chops-service-accounts.iam.gserviceaccount.com"
+        shadow_pool = "luci.flex.try"
+        shadow_properties = {"is_ci": False}
 
     luci.builder(
         name = name,
@@ -458,6 +461,9 @@ def builder(builder_type, name, os, cpu, properties):
         service_account = "openscreen-{}-builder@chops-service-accounts.iam.gserviceaccount.com".format(
             builder_type,
         ),
+        shadow_service_account = shadow_service_account,
+        shadow_pool = shadow_pool,
+        shadow_properties = shadow_properties,
         triggered_by = triggers,
     )
 
@@ -640,6 +646,7 @@ def chromium_try_and_ci_builders(
     ci.builder(
         bucket = "ci",
         pool = "luci.flex.ci",
+        shadow_pool = "luci.flex.try",
         builder_group = "client.openscreen.chromium",
         service_account = "openscreen-ci-builder@chops-service-accounts.iam.gserviceaccount.com",
         shadow_service_account = "openscreen-try-builder@chops-service-accounts.iam.gserviceaccount.com",
