@@ -29,7 +29,11 @@ if (use_rust_rtp_parser) {
   rust_static_library("rtp_rust") {
     crate_root = "impl/rtp_wire.rs"
     allow_unsafe = true
-    sources = [ crate_root ]
+    sources = [
+      crate_root,
+      "impl/rtp_wire_io.rs",
+      "impl/rtp_wire_parser.rs",
+    ]
     cxx_bindings = [ crate_root ]
     deps = [ "//third_party/rust/strum/v0_28:lib" ]
     configs += openscreen_add_public_configs
