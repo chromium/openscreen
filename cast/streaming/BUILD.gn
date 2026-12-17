@@ -31,6 +31,7 @@ if (use_rust_rtp_parser) {
     allow_unsafe = true
     sources = [
       crate_root,
+      "impl/rtp_wire_builder.rs",
       "impl/rtp_wire_io.rs",
       "impl/rtp_wire_parser.rs",
     ]

@@ -7,10 +7,17 @@
 #include "cast/streaming/impl/packet_util.h"
 #include "util/osp_logging.h"
 
+#if defined(USE_RUST_RTP_PARSER)
+#include <limits>
+
+#include "cast/streaming/impl/rtp_wire.rs.h"
+#endif  // defined(USE_RUST_RTP_PARSER)
+
 namespace openscreen::cast {
 
-SenderReportBuilder::SenderReportBuilder(RtcpSession& session)
-    : session_(session) {}
+SenderReportBuilder::SenderReportBuilder(RtcpSession& session,
+                                         RtpParserVersion version)
+    : session_(session), version_(version) {}
 
 SenderReportBuilder::~SenderReportBuilder() = default;
 
@@ -18,6 +25,48 @@ std::pair<ByteBuffer, StatusReportId> SenderReportBuilder::BuildPacket(
     const RtcpSenderReport& sender_report,
     ByteBuffer buffer) const {
   OSP_CHECK_GE(buffer.size(), kRequiredBufferSize);
+
+  const NtpTimestamp ntp_timestamp =
+      session_->ntp_converter().ToNtpTimestamp(sender_report.reference_time);
+
+#if defined(USE_RUST_RTP_PARSER)
+  if (version_ == RtpParserVersion::kV2) {
+    WireSenderReport wire;
+    wire.has_sender_report = true;
+    wire.ntp_timestamp = ntp_timestamp;
+    wire.truncated_rtp_timestamp = sender_report.rtp_timestamp.lower_32_bits();
+    wire.send_packet_count = sender_report.send_packet_count;
+    wire.send_octet_count = sender_report.send_octet_count;
+    if (sender_report.report_block) {
+      const RtcpReportBlock& rb = *sender_report.report_block;
+      const int64_t jitter_ticks = rb.jitter / RtpTimeDelta::FromTicks(1);
+      OSP_CHECK_GE(jitter_ticks, 0);
+      OSP_CHECK_LE(jitter_ticks, int64_t{std::numeric_limits<uint32_t>::max()});
+      const int64_t delay_ticks = rb.delay_since_last_report.count();
+      OSP_CHECK_GE(delay_ticks, 0);
+      OSP_CHECK_LE(delay_ticks, int64_t{std::numeric_limits<uint32_t>::max()});
+
+      wire.has_report_block = true;
+      wire.report_block.ssrc = rb.ssrc;
+      wire.report_block.packet_fraction_lost_numerator =
+          rb.packet_fraction_lost_numerator;
+      wire.report_block.cumulative_packets_lost = rb.cumulative_packets_lost;
+      wire.report_block.extended_high_sequence_number =
+          rb.extended_high_sequence_number;
+      wire.report_block.jitter_ticks = static_cast<uint32_t>(jitter_ticks);
+      wire.report_block.last_status_report_id = rb.last_status_report_id;
+      wire.report_block.delay_since_last_report_ticks =
+          static_cast<uint32_t>(delay_ticks);
+    }
+
+    const rust::Slice<uint8_t> out_slice(buffer.data(), buffer.size());
+    const size_t written =
+        build_sender_report_packet(session_->sender_ssrc(), wire, out_slice);
+    OSP_CHECK_GT(written, 0u);
+    return std::make_pair(ByteBuffer(buffer.data(), written),
+                          ToStatusReportId(ntp_timestamp));
+  }
+#endif  // defined(USE_RUST_RTP_PARSER)
 
   uint8_t* const packet_begin = buffer.data();
 
@@ -33,8 +82,6 @@ std::pair<ByteBuffer, StatusReportId> SenderReportBuilder::BuildPacket(
   header.AppendFields(buffer);
 
   AppendField<uint32_t>(session_->sender_ssrc(), buffer);
-  const NtpTimestamp ntp_timestamp =
-      session_->ntp_converter().ToNtpTimestamp(sender_report.reference_time);
   AppendField<uint64_t>(ntp_timestamp, buffer);
   AppendField<uint32_t>(sender_report.rtp_timestamp.lower_32_bits(), buffer);
   AppendField<uint32_t>(sender_report.send_packet_count, buffer);

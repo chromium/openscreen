@@ -27,7 +27,8 @@ class RtpPacketizer {
   // for further info.
   RtpPacketizer(RtpPayloadType payload_type,
                 Ssrc sender_ssrc,
-                int max_packet_size);
+                int max_packet_size,
+                RtpParserVersion version = GetDefaultRtpParserVersion());
 
   ~RtpPacketizer();
 
@@ -67,6 +68,7 @@ class RtpPacketizer {
 
   const Ssrc sender_ssrc_;
   const int max_packet_size_;
+  const RtpParserVersion version_;
 
   // Incremented each time GeneratePacket() is called. Every packet, even those
   // re-transmitted, must have different sequence numbers (within wrap-around

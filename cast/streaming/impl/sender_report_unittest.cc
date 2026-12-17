@@ -26,7 +26,7 @@ class SenderReportTest : public testing::TestWithParam<RtpParserVersion> {
 
  private:
   RtcpSession session_{kSenderSsrc, kReceiverSsrc, Clock::now()};
-  SenderReportBuilder builder_{session_};
+  SenderReportBuilder builder_{session_, GetParam()};
   SenderReportParser parser_{session_, GetParam()};
 };
 

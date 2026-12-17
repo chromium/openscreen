@@ -21,7 +21,9 @@ namespace openscreen::cast {
 // Builds RTCP packets containing one Sender Report.
 class SenderReportBuilder {
  public:
-  explicit SenderReportBuilder(RtcpSession& session);
+  explicit SenderReportBuilder(
+      RtcpSession& session,
+      RtpParserVersion version = GetDefaultRtpParserVersion());
   ~SenderReportBuilder();
 
   // Serializes the given `sender_report` as a RTCP packet and writes it to
@@ -43,6 +45,7 @@ class SenderReportBuilder {
 
  private:
   const raw_ref<RtcpSession> session_;
+  const RtpParserVersion version_;
 };
 
 }  // namespace openscreen::cast

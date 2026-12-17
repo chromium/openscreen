@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <cstring>
 #include <vector>
 
 #include "cast/streaming/impl/rtp_wire.rs.h"
@@ -244,6 +245,186 @@ TEST(RtpWireTest, ParseCompoundRtcpFeedbackWithNacksAndAcks) {
   ASSERT_EQ(out.received_frames.size(), 2u);
   EXPECT_EQ(out.received_frames[0], 12);
   EXPECT_EQ(out.received_frames[1], 14);
+}
+
+TEST(RtpWireTest, BuildAndParseRtpPacketRoundTrip) {
+  const uint8_t kPayload[] = {0xde, 0xad, 0xbe, 0xef, 0x42};
+  uint8_t out_buf[64] = {};
+
+  WireRtpPacketBuildParams params;
+  params.payload_type = 96;
+  params.is_last_packet = true;
+  params.sequence_number = 0x1234;
+  params.truncated_rtp_timestamp = 0x00015f90;
+  params.sender_ssrc = kSenderSsrc;
+  params.is_key_frame = true;
+  params.truncated_frame_id = 7;
+  params.packet_id = 0;
+  params.max_packet_id = 2;
+  params.truncated_referenced_frame_id = 7;
+  params.has_new_playout_delay = true;
+  params.new_playout_delay_ms = 400;
+
+  const size_t written = build_rtp_packet(
+      params, rust::Slice<const uint8_t>(kPayload, sizeof(kPayload)),
+      rust::Slice<uint8_t>(out_buf, sizeof(out_buf)));
+  // 19-byte base header + 4-byte adaptive latency ext + 5-byte payload = 28.
+  ASSERT_EQ(written, 28u);
+  // Marker bit should be set because is_last_packet = true.
+  EXPECT_EQ(out_buf[1], 0x80 | 96);
+
+  WireRtpPacket parsed;
+  ASSERT_TRUE(parse_rtp_packet(rust::Slice<const uint8_t>(out_buf, written),
+                               kSenderSsrc, parsed));
+  EXPECT_EQ(parsed.payload_type, 96);
+  EXPECT_EQ(parsed.sequence_number, 0x1234);
+  EXPECT_EQ(parsed.truncated_rtp_timestamp, 0x00015f90u);
+  EXPECT_TRUE(parsed.is_key_frame);
+  EXPECT_TRUE(parsed.has_referenced_frame_id);
+  EXPECT_EQ(parsed.truncated_frame_id, 7);
+  EXPECT_EQ(parsed.packet_id, 0);
+  EXPECT_EQ(parsed.max_packet_id, 2);
+  EXPECT_EQ(parsed.truncated_referenced_frame_id, 7);
+  EXPECT_TRUE(parsed.has_new_playout_delay);
+  EXPECT_EQ(parsed.new_playout_delay_ms, 400);
+  EXPECT_EQ(parsed.payload_offset, 23u);
+  EXPECT_EQ(parsed.payload_len, sizeof(kPayload));
+  EXPECT_EQ(memcmp(out_buf + parsed.payload_offset, kPayload, sizeof(kPayload)),
+            0);
+
+  // Also test without adaptive latency extension and without marker bit.
+  params.is_last_packet = false;
+  params.is_key_frame = false;
+  params.has_new_playout_delay = false;
+  params.truncated_referenced_frame_id = 6;
+  const size_t written_no_ext = build_rtp_packet(
+      params, rust::Slice<const uint8_t>(kPayload, sizeof(kPayload)),
+      rust::Slice<uint8_t>(out_buf, sizeof(out_buf)));
+  ASSERT_EQ(written_no_ext, 24u);
+  EXPECT_EQ(out_buf[1], 96);
+
+  ASSERT_TRUE(
+      parse_rtp_packet(rust::Slice<const uint8_t>(out_buf, written_no_ext),
+                       kSenderSsrc, parsed));
+  EXPECT_FALSE(parsed.is_key_frame);
+  EXPECT_FALSE(parsed.has_new_playout_delay);
+  EXPECT_EQ(parsed.truncated_referenced_frame_id, 6);
+  EXPECT_EQ(parsed.payload_offset, 19u);
+  EXPECT_EQ(parsed.payload_len, sizeof(kPayload));
+}
+
+TEST(RtpWireTest, BuildRtpPacketInvalidInputs) {
+  const uint8_t kPayload[] = {0x01, 0x02};
+  uint8_t small_buf[10] = {};
+  uint8_t ok_buf[64] = {};
+
+  WireRtpPacketBuildParams params;
+  params.payload_type = 96;
+  params.sender_ssrc = kSenderSsrc;
+  params.packet_id = 0;
+  params.max_packet_id = 1;
+
+  // Buffer too small.
+  EXPECT_EQ(build_rtp_packet(
+                params, rust::Slice<const uint8_t>(kPayload, sizeof(kPayload)),
+                rust::Slice<uint8_t>(small_buf, sizeof(small_buf))),
+            0u);
+
+  // max_packet_id == 0xffff (reserved for kAllPacketsLost).
+  params.max_packet_id = 0xffff;
+  EXPECT_EQ(build_rtp_packet(
+                params, rust::Slice<const uint8_t>(kPayload, sizeof(kPayload)),
+                rust::Slice<uint8_t>(ok_buf, sizeof(ok_buf))),
+            0u);
+
+  // packet_id > max_packet_id.
+  params.packet_id = 3;
+  params.max_packet_id = 2;
+  EXPECT_EQ(build_rtp_packet(
+                params, rust::Slice<const uint8_t>(kPayload, sizeof(kPayload)),
+                rust::Slice<uint8_t>(ok_buf, sizeof(ok_buf))),
+            0u);
+}
+
+TEST(RtpWireTest, BuildAndParseSenderReportRoundTrip) {
+  uint8_t out_buf[64] = {};
+
+  // Without report block.
+  WireSenderReport report;
+  report.has_sender_report = true;
+  report.ntp_timestamp = 0xe0732e5480000000ULL;
+  report.truncated_rtp_timestamp = 90000;
+  report.send_packet_count = 100;
+  report.send_octet_count = 50000;
+  report.has_report_block = false;
+
+  const size_t written_no_rb = build_sender_report_packet(
+      kSenderSsrc, report, rust::Slice<uint8_t>(out_buf, sizeof(out_buf)));
+  ASSERT_EQ(written_no_rb, 28u);
+
+  WireSenderReport parsed;
+  ASSERT_TRUE(parse_sender_report_packet(
+      rust::Slice<const uint8_t>(out_buf, written_no_rb), kSenderSsrc,
+      kReceiverSsrc, parsed));
+  EXPECT_TRUE(parsed.has_sender_report);
+  EXPECT_EQ(parsed.ntp_timestamp, report.ntp_timestamp);
+  EXPECT_EQ(parsed.truncated_rtp_timestamp, report.truncated_rtp_timestamp);
+  EXPECT_EQ(parsed.send_packet_count, report.send_packet_count);
+  EXPECT_EQ(parsed.send_octet_count, report.send_octet_count);
+  EXPECT_FALSE(parsed.has_report_block);
+
+  // With report block.
+  report.has_report_block = true;
+  report.report_block.ssrc = kReceiverSsrc;
+  report.report_block.packet_fraction_lost_numerator = 5;
+  report.report_block.cumulative_packets_lost = 123;
+  report.report_block.extended_high_sequence_number = 1500;
+  report.report_block.jitter_ticks = 20;
+  report.report_block.last_status_report_id = 0x12345678;
+  report.report_block.delay_since_last_report_ticks = 0x00010000;
+
+  const size_t written_with_rb = build_sender_report_packet(
+      kSenderSsrc, report, rust::Slice<uint8_t>(out_buf, sizeof(out_buf)));
+  ASSERT_EQ(written_with_rb, 52u);
+
+  ASSERT_TRUE(parse_sender_report_packet(
+      rust::Slice<const uint8_t>(out_buf, written_with_rb), kSenderSsrc,
+      kReceiverSsrc, parsed));
+  EXPECT_TRUE(parsed.has_report_block);
+  EXPECT_EQ(parsed.report_block.ssrc, kReceiverSsrc);
+  EXPECT_EQ(parsed.report_block.packet_fraction_lost_numerator, 5);
+  EXPECT_EQ(parsed.report_block.cumulative_packets_lost, 123);
+  EXPECT_EQ(parsed.report_block.extended_high_sequence_number, 1500u);
+  EXPECT_EQ(parsed.report_block.jitter_ticks, 20u);
+  EXPECT_EQ(parsed.report_block.last_status_report_id, 0x12345678u);
+  EXPECT_EQ(parsed.report_block.delay_since_last_report_ticks, 0x00010000u);
+}
+
+TEST(RtpWireTest, BuildSenderReportInvalidInputs) {
+  uint8_t small_buf[20] = {};
+  uint8_t ok_buf[64] = {};
+
+  WireSenderReport report;
+  report.has_sender_report = true;
+  report.has_report_block = false;
+  EXPECT_EQ(build_sender_report_packet(
+                kSenderSsrc, report,
+                rust::Slice<uint8_t>(small_buf, sizeof(small_buf))),
+            0u);
+
+  report.has_report_block = true;
+  report.report_block.packet_fraction_lost_numerator = 256;
+  EXPECT_EQ(
+      build_sender_report_packet(kSenderSsrc, report,
+                                 rust::Slice<uint8_t>(ok_buf, sizeof(ok_buf))),
+      0u);
+
+  report.report_block.packet_fraction_lost_numerator = 0;
+  report.report_block.cumulative_packets_lost = -1;
+  EXPECT_EQ(
+      build_sender_report_packet(kSenderSsrc, report,
+                                 rust::Slice<uint8_t>(ok_buf, sizeof(ok_buf))),
+      0u);
 }
 
 }  // namespace

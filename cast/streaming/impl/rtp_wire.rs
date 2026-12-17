@@ -15,9 +15,11 @@
 //! bit-packing rules, this crate provides a panic-free wire parser using
 //! safe Rust slice operations and CXX FFI bindings.
 
+mod rtp_wire_builder;
 mod rtp_wire_io;
 mod rtp_wire_parser;
 
+pub use rtp_wire_builder::{build_rtp_packet, build_sender_report_packet};
 pub use rtp_wire_parser::{
     inspect_packet_for_routing, parse_compound_rtcp, parse_rtcp_common_header,
     parse_rtcp_report_block, parse_rtp_packet, parse_sender_report_packet,
@@ -93,6 +95,22 @@ pub mod ffi {
     }
 
     #[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+    pub struct WireRtpPacketBuildParams {
+        pub payload_type: u8,
+        pub is_last_packet: bool,
+        pub sequence_number: u16,
+        pub truncated_rtp_timestamp: u32,
+        pub sender_ssrc: u32,
+        pub is_key_frame: bool,
+        pub truncated_frame_id: u8,
+        pub packet_id: u16,
+        pub max_packet_id: u16,
+        pub truncated_referenced_frame_id: u8,
+        pub has_new_playout_delay: bool,
+        pub new_playout_delay_ms: u16,
+    }
+
+    #[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
     pub struct WirePacketNack {
         pub frame_id: i64,
         pub packet_id: u16,
@@ -150,6 +168,16 @@ pub mod ffi {
             max_feedback_frame_id: i64,
             out: &mut WireCompoundRtcp,
         ) -> bool;
+        fn build_rtp_packet(
+            params: &WireRtpPacketBuildParams,
+            payload: &[u8],
+            out: &mut [u8],
+        ) -> usize;
+        fn build_sender_report_packet(
+            sender_ssrc: u32,
+            report: &WireSenderReport,
+            out: &mut [u8],
+        ) -> usize;
     }
 }
 
@@ -159,15 +187,21 @@ pub mod ffi {
 
 pub(crate) const RTP_PACKET_MIN_VALID_SIZE: usize = 18;
 pub(crate) const RTP_REQUIRED_FIRST_BYTE: u8 = 0b1000_0000;
+pub(crate) const RTP_MARKER_BIT_MASK: u8 = 0b1000_0000;
 pub(crate) const RTP_PAYLOAD_TYPE_MASK: u8 = 0b0111_1111;
 pub(crate) const RTP_KEY_FRAME_BIT_MASK: u8 = 0b1000_0000;
 pub(crate) const RTP_HAS_REF_FRAME_ID_BIT_MASK: u8 = 0b0100_0000;
 pub(crate) const RTP_EXTENSION_COUNT_MASK: u8 = 0b0011_1111;
 pub(crate) const ADAPTIVE_LATENCY_RTP_EXTENSION_TYPE: u8 = 1;
+pub(crate) const NUM_EXTENSION_DATA_SIZE_FIELD_BITS: u32 = 10;
 pub(crate) const ALL_PACKETS_LOST: u16 = 0xffff;
 
 pub(crate) const RTCP_COMMON_HEADER_SIZE: usize = 4;
 pub(crate) const RTCP_REQUIRED_VERSION_AND_PADDING_BITS: u8 = 0b100;
+pub(crate) const RTCP_REPORT_COUNT_FIELD_NUM_BITS: u32 = 5;
+pub(crate) const RTCP_REPORT_COUNT_MASK: u8 = 0x1f;
+pub(crate) const RTCP_CUMULATIVE_PACKETS_FIELD_NUM_BITS: u32 = 24;
+pub(crate) const RTCP_CUMULATIVE_PACKETS_MASK: u32 = 0x00ff_ffff;
 pub(crate) const RTCP_REPORT_BLOCK_SIZE: usize = 24;
 pub(crate) const RTCP_SENDER_REPORT_SIZE: usize = 24;
 pub(crate) const RTCP_RECEIVER_REPORT_SIZE: usize = 4;

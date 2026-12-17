@@ -15,6 +15,10 @@
 #include "util/osp_logging.h"
 #include "util/trace_logging.h"
 
+#if defined(USE_RUST_RTP_PARSER)
+#include "cast/streaming/impl/rtp_wire.rs.h"
+#endif  // defined(USE_RUST_RTP_PARSER)
+
 namespace openscreen::cast {
 
 namespace {
@@ -38,10 +42,12 @@ uint16_t GenerateRandomSequenceNumberStart() {
 
 RtpPacketizer::RtpPacketizer(RtpPayloadType payload_type,
                              Ssrc sender_ssrc,
-                             int max_packet_size)
+                             int max_packet_size,
+                             RtpParserVersion version)
     : payload_type_7bits_(static_cast<uint8_t>(payload_type)),
       sender_ssrc_(sender_ssrc),
       max_packet_size_(max_packet_size),
+      version_(version),
       sequence_number_(GenerateRandomSequenceNumberStart()) {
   OSP_CHECK(IsRtpPayloadType(payload_type_7bits_));
   OSP_CHECK_GT(max_packet_size_, kMaxRtpHeaderSize);
@@ -80,6 +86,37 @@ ByteBuffer RtpPacketizer::GeneratePacket(const EncryptedFrame& frame,
   packet_size += data_chunk_size;
   OSP_CHECK_LE(packet_size, max_packet_size_);
   const ByteBuffer packet(buffer.data(), packet_size);
+  auto data_chunk = frame.data.subspan(data_chunk_start, data_chunk_size);
+
+#if defined(USE_RUST_RTP_PARSER)
+  if (version_ == RtpParserVersion::kV2) {
+    WireRtpPacketBuildParams params;
+    params.payload_type = payload_type_7bits_;
+    params.is_last_packet = is_last_packet;
+    params.sequence_number = sequence_number_++;
+    params.truncated_rtp_timestamp = frame.rtp_timestamp.lower_32_bits();
+    params.sender_ssrc = sender_ssrc_;
+    params.is_key_frame =
+        frame.dependency == EncodedFrame::Dependency::kKeyFrame;
+    params.truncated_frame_id = frame.frame_id.lower_8_bits();
+    params.packet_id = packet_id;
+    params.max_packet_id = static_cast<uint16_t>(num_packets - 1);
+    params.truncated_referenced_frame_id =
+        frame.referenced_frame_id.lower_8_bits();
+    params.has_new_playout_delay = include_adaptive_latency_change;
+    params.new_playout_delay_ms =
+        include_adaptive_latency_change
+            ? static_cast<uint16_t>(frame.new_playout_delay.count())
+            : 0;
+
+    const rust::Slice<const uint8_t> payload_slice(data_chunk.data(),
+                                                   data_chunk.size());
+    const rust::Slice<uint8_t> out_slice(buffer.data(), buffer.size());
+    const size_t written = build_rtp_packet(params, payload_slice, out_slice);
+    OSP_CHECK_EQ(written, static_cast<size_t>(packet_size));
+    return packet;
+  }
+#endif  // defined(USE_RUST_RTP_PARSER)
 
   // RTP Header.
   AppendField<uint8_t>(kRtpRequiredFirstByte, buffer);
@@ -112,7 +149,6 @@ ByteBuffer RtpPacketizer::GeneratePacket(const EncryptedFrame& frame,
   }
 
   // Copy the encrypted payload data into the packet.
-  auto data_chunk = frame.data.subspan(data_chunk_start, data_chunk_size);
   std::copy(data_chunk.begin(), data_chunk.end(), buffer.data());
 
   return packet;

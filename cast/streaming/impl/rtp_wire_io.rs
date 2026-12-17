@@ -91,3 +91,57 @@ impl<'a> Reader<'a> {
         Some(Reader::new(slice))
     }
 }
+
+/// Error returned by wire-format serialization helpers.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum WriteError {
+    BufferTooSmall,
+    InvalidArgument,
+}
+
+/// Zero-copy, panic-free byte slice writer for wire-format serialization.
+pub(crate) struct Writer<'a> {
+    data: &'a mut [u8],
+    offset: usize,
+}
+
+impl<'a> Writer<'a> {
+    #[inline]
+    pub(crate) fn new(data: &'a mut [u8]) -> Self {
+        Self { data, offset: 0 }
+    }
+
+    #[inline]
+    pub(crate) const fn offset(&self) -> usize {
+        self.offset
+    }
+
+    #[inline]
+    pub(crate) fn write_bytes(&mut self, src: &[u8]) -> Result<(), WriteError> {
+        let end = self.offset.checked_add(src.len()).ok_or(WriteError::BufferTooSmall)?;
+        let dst = self.data.get_mut(self.offset..end).ok_or(WriteError::BufferTooSmall)?;
+        dst.copy_from_slice(src);
+        self.offset = end;
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn write_u8(&mut self, value: u8) -> Result<(), WriteError> {
+        self.write_bytes(&[value])
+    }
+
+    #[inline]
+    pub(crate) fn write_u16_be(&mut self, value: u16) -> Result<(), WriteError> {
+        self.write_bytes(&value.to_be_bytes())
+    }
+
+    #[inline]
+    pub(crate) fn write_u32_be(&mut self, value: u32) -> Result<(), WriteError> {
+        self.write_bytes(&value.to_be_bytes())
+    }
+
+    #[inline]
+    pub(crate) fn write_u64_be(&mut self, value: u64) -> Result<(), WriteError> {
+        self.write_bytes(&value.to_be_bytes())
+    }
+}
