@@ -4,7 +4,7 @@
 
 //! Top-level OSP wire message enum, framing codecs, and QUIC `MessageDemuxer`.
 
-use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
 use osp_cbor::{CborError, CborReader, CborWriter};
@@ -287,6 +287,24 @@ fn decode_cbor_payload(
     }
 }
 
+fn decode_available_messages(
+    input: &[u8],
+    messages: &mut Vec<OspMessage>,
+) -> Result<usize, CborError> {
+    let mut offset = 0;
+    while offset < input.len() {
+        match decode_framed_message(&input[offset..]) {
+            Ok((msg, consumed)) => {
+                messages.push(msg);
+                offset += consumed;
+            }
+            Err(CborError::Incomplete) => break,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(offset)
+}
+
 /// Stateful per-QUIC-stream reassembler for `[VarUint(type_key)][CBOR payload]`
 /// messages.
 ///
@@ -338,38 +356,49 @@ impl MessageDemuxer {
         data: &[u8],
         fin: bool,
     ) -> Result<Vec<OspMessage>, CborError> {
-        let input = match self.streams.remove(&stream_id) {
-            Some(mut pending) => {
-                pending.extend_from_slice(data);
-                Cow::Owned(pending)
-            }
-            None => Cow::Borrowed(data),
-        };
-
         let mut messages = Vec::new();
-        let mut offset = 0;
-        while offset < input.len() {
-            match decode_framed_message(&input[offset..]) {
-                Ok((msg, consumed)) => {
-                    messages.push(msg);
-                    offset += consumed;
+        match self.streams.entry(stream_id) {
+            Entry::Vacant(vacant) => {
+                let offset = decode_available_messages(data, &mut messages)?;
+                let partial = &data[offset..];
+                if partial.is_empty() {
+                    return Ok(messages);
                 }
-                Err(CborError::Incomplete) => break,
-                Err(err) => return Err(err),
+                if fin {
+                    return Err(CborError::Malformed);
+                }
+                if partial.len() > self.max_buffer_bytes {
+                    return Err(CborError::LimitExceeded);
+                }
+                vacant.insert(partial.to_vec());
+            }
+            Entry::Occupied(mut occupied) => {
+                let pending = occupied.get_mut();
+                pending.extend_from_slice(data);
+                let offset = match decode_available_messages(pending, &mut messages) {
+                    Ok(offset) => offset,
+                    Err(err) => {
+                        occupied.remove();
+                        return Err(err);
+                    }
+                };
+                if offset == pending.len() {
+                    occupied.remove();
+                    return Ok(messages);
+                }
+                if fin {
+                    occupied.remove();
+                    return Err(CborError::Malformed);
+                }
+                if offset > 0 {
+                    pending.drain(..offset);
+                }
+                if pending.len() > self.max_buffer_bytes {
+                    occupied.remove();
+                    return Err(CborError::LimitExceeded);
+                }
             }
         }
-
-        let partial = &input[offset..];
-        if partial.is_empty() {
-            return Ok(messages);
-        }
-        if fin {
-            return Err(CborError::Malformed);
-        }
-        if partial.len() > self.max_buffer_bytes {
-            return Err(CborError::LimitExceeded);
-        }
-        self.streams.insert(stream_id, partial.to_vec());
         Ok(messages)
     }
 

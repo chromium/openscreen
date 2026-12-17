@@ -8,7 +8,7 @@ import("../../gni/openscreen.gni")
 
 if (!is_win && enable_rust) {
   openscreen_rust_static_library("messages") {
-    visibility = [ "..:*" ]
+    visibility = [ "../*" ]
     crate_name = "osp_messages"
     crate_root = "lib.rs"
     sources = [
