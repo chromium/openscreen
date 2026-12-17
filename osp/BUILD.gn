@@ -32,6 +32,7 @@ if (!is_win) {
         ":cbor",
         ":varuint",
         "messages",
+        "session",
       ]
     }
 
@@ -45,6 +46,7 @@ if (!is_win) {
           "unittests/codec.rs",
           "unittests/lib.rs",
           "unittests/messages.rs",
+          "unittests/negotiation.rs",
           "unittests/streaming_messages.rs",
         ]
         deps = [

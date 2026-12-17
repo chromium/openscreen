@@ -1,0 +1,25 @@
+# Copyright 2026 The Chromium Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/config/rust.gni")
+import("//build_overrides/build.gni")
+import("../../gni/openscreen.gni")
+
+if (!is_win && enable_rust) {
+  openscreen_rust_static_library("session") {
+    visibility = [ "..:*" ]
+    crate_name = "osp_session"
+    crate_root = "lib.rs"
+    sources = [
+      "auth.rs",
+      "lib.rs",
+      "negotiation.rs",
+      "types.rs",
+    ]
+    public_deps = [
+      "..:cbor",
+      "../messages",
+    ]
+  }
+}
