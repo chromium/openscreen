@@ -47,6 +47,7 @@ if (!is_win) {
           "unittests/lib.rs",
           "unittests/messages.rs",
           "unittests/negotiation.rs",
+          "unittests/session.rs",
           "unittests/streaming_messages.rs",
         ]
         deps = [

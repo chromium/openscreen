@@ -13,8 +13,10 @@ if (!is_win && enable_rust) {
     crate_root = "lib.rs"
     sources = [
       "auth.rs",
+      "controller.rs",
       "lib.rs",
       "negotiation.rs",
+      "receiver.rs",
       "types.rs",
     ]
     public_deps = [

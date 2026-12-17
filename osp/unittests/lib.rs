@@ -7,4 +7,5 @@
 mod codec;
 mod messages;
 mod negotiation;
+mod session;
 mod streaming_messages;

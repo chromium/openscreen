@@ -16,6 +16,8 @@ pub use osp_messages::{
     OspMessage, RemotePlaybackControls, StreamingBufferStatus, VideoFrame,
 };
 pub use osp_session::{
-    ControllerAuthenticator, MediaStreamKind, OspReceiverConfig, OutboundMessage, ProtoError,
-    QueuedDataFrame, ReceiverAuthenticator, SessionKey, SessionMode, StreamTarget,
+    ControllerAuthenticator, ControllerEvent, ControllerOutput, MediaStreamKind,
+    OspControllerEngine, OspReceiverConfig, OspReceiverEngine, OutboundMessage, ProtoError,
+    QueuedDataFrame, ReceiverAuthenticator, ReceiverEvent, ReceiverOutput, SessionKey, SessionMode,
+    StreamTarget,
 };
