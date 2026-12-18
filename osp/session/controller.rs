@@ -3,24 +3,44 @@
 // found in the LICENSE file.
 
 //! Sans-I/O OSP controller engine: optional authentication, capability
-//! discovery, and presentation control.
+//! discovery, session start, playback control, and media frame queuing.
 
 use osp_messages::{
-    encode_framed_message, AgentInfo, AuthStatusResult, MessageDemuxer, OspMessage, OspResult,
-    StreamingCapabilities,
+    encode_framed_message, AgentInfo, AudioFrame, AuthStatusResult, DataFrame, MediaStreamOffer,
+    MessageDemuxer, OspMessage, OspResult, RemotePlaybackControls, RemotePlaybackState,
+    StreamingBufferStatus, StreamingCapabilities, StreamingSessionStartParams, VideoEncodingOffer,
+    VideoFrame, VideoResolution,
 };
 
 use crate::auth::{ControllerAuthenticator, SessionKey};
-use crate::types::{OutboundMessage, ProtoError, SessionMode};
+use crate::types::{
+    MediaStreamKind, OutboundMessage, ProtoError, QueuedDataFrame, SessionMode, StreamTarget,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum ControllerEvent {
     ReceiverInfo(AgentInfo),
-    Authenticated { session_key: SessionKey },
+    Authenticated {
+        session_key: SessionKey,
+    },
     AuthenticationFailed,
     CapabilitiesReceived(StreamingCapabilities),
-    PresentationStarted { connection_id: u64 },
+    PresentationStarted {
+        connection_id: u64,
+    },
+    SessionStarted {
+        mode: SessionMode,
+        session_id: u64,
+        remote_playback_id: Option<u64>,
+    },
+    RemoteStateUpdated(RemotePlaybackState),
+    ReceiverStats {
+        decoded_frames: u64,
+        lost_frames: u64,
+        buffer_status: StreamingBufferStatus,
+        keyframe_needed: bool,
+    },
     SessionTerminated,
 }
 
@@ -38,6 +58,15 @@ pub struct OspControllerEngine {
     next_request_id: u64,
     authenticated: bool,
     mode: Option<SessionMode>,
+    streaming_session_id: u64,
+    remote_playback_id: u64,
+    video_encoding_id: u64,
+    audio_encoding_id: Option<u64>,
+    data_encoding_id: Option<u64>,
+    video_offered: bool,
+    next_video_seq: u64,
+    next_data_seq: u64,
+    last_buffer_status: StreamingBufferStatus,
 }
 
 impl Default for OspControllerEngine {
@@ -67,12 +96,33 @@ impl OspControllerEngine {
             next_request_id: 1,
             authenticated,
             mode: None,
+            streaming_session_id: 0,
+            remote_playback_id: 0,
+            video_encoding_id: 200,
+            audio_encoding_id: None,
+            data_encoding_id: None,
+            video_offered: false,
+            next_video_seq: 0,
+            next_data_seq: 0,
+            last_buffer_status: StreamingBufferStatus::EnoughData,
         }
     }
 
     #[must_use]
     pub fn is_authenticated(&self) -> bool {
         self.authenticated
+    }
+
+    /// Returns the active Remoting epoch (`remote_playback_id`) when in
+    /// `SessionMode::Remoting`.
+    #[must_use]
+    pub fn active_remote_playback_id(&self) -> Option<u64> {
+        (self.mode == Some(SessionMode::Remoting)).then_some(self.remote_playback_id)
+    }
+
+    #[must_use]
+    pub fn receiver_buffer_status(&self) -> StreamingBufferStatus {
+        self.last_buffer_status
     }
 
     #[must_use]
@@ -113,14 +163,238 @@ impl OspControllerEngine {
         Ok(OutboundMessage::control(encode_framed_message(&msg)?))
     }
 
-    pub fn terminate_session(&mut self) -> Result<OutboundMessage, ProtoError> {
-        let Some(SessionMode::Presentation) = self.mode.take() else {
+    pub fn start_remoting_session(
+        &mut self,
+        codec_name: &str,
+        width: u32,
+        height: u32,
+        time_scale: u64,
+        extra_data: &[u8],
+    ) -> Result<OutboundMessage, ProtoError> {
+        let offer = MediaStreamOffer {
+            media_stream_id: 1,
+            display_name: Some("Open Screen Rust Remoting".to_owned()),
+            audio: Vec::new(),
+            video: vec![VideoEncodingOffer {
+                encoding_id: self.video_encoding_id,
+                codec_name: codec_name.to_owned(),
+                time_scale,
+                resolution: Some(VideoResolution {
+                    width: u64::from(width),
+                    height: u64::from(height),
+                }),
+                codec_config: if extra_data.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![extra_data.to_vec()]
+                },
+                ..Default::default()
+            }],
+            data: Vec::new(),
+        };
+        let controls = RemotePlaybackControls {
+            paused: Some(false),
+            volume: Some(1.0),
+            playback_rate: Some(1.0),
+            ..Default::default()
+        };
+        self.start_remoting_with_offer(offer, controls)
+    }
+
+    /// Starts buffered `RemotePlayback` remoting of any mix of audio, video,
+    /// and data encodings described by `offer`, with `controls` as the initial
+    /// playback state. Increments `remote_playback_id` to allocate a fresh
+    /// playback epoch; subsequent `queue_*` calls target that epoch.
+    pub fn start_remoting_with_offer(
+        &mut self,
+        offer: MediaStreamOffer,
+        controls: RemotePlaybackControls,
+    ) -> Result<OutboundMessage, ProtoError> {
+        if offer.audio.is_empty() && offer.video.is_empty() && offer.data.is_empty() {
+            return Err(ProtoError::InvalidSession);
+        }
+        self.mode = Some(SessionMode::Remoting);
+        self.streaming_session_id += 1;
+        self.remote_playback_id += 1;
+        self.next_video_seq = 0;
+        self.next_data_seq = 0;
+        self.video_offered = !offer.video.is_empty();
+        if let Some(v) = offer.video.first() {
+            self.video_encoding_id = v.encoding_id;
+        }
+        self.audio_encoding_id = offer.audio.first().map(|a| a.encoding_id);
+        self.data_encoding_id = offer.data.first().map(|d| d.encoding_id);
+        let req = OspMessage::RemotePlaybackStartRequest {
+            request_id: self.alloc_request_id(),
+            remote_playback_id: self.remote_playback_id,
+            sources: Vec::new(),
+            controls: Some(controls),
+            remoting: Some(StreamingSessionStartParams {
+                streaming_session_id: self.streaming_session_id,
+                stream_offers: vec![offer],
+                desired_stats_interval_us: 250_000,
+            }),
+        };
+        Ok(OutboundMessage::control(encode_framed_message(&req)?))
+    }
+
+    pub fn modify_remote_playback(
+        &mut self,
+        controls: RemotePlaybackControls,
+    ) -> Result<OutboundMessage, ProtoError> {
+        if self.mode != Some(SessionMode::Remoting) {
+            return Err(ProtoError::InvalidSession);
+        }
+        if controls.seek.is_some() || controls.fast_seek.is_some() {
+            self.remote_playback_id += 1;
+            self.next_video_seq = 0;
+        }
+        let msg = OspMessage::RemotePlaybackModifyRequest {
+            request_id: self.alloc_request_id(),
+            remote_playback_id: self.remote_playback_id,
+            controls,
+        };
+        Ok(OutboundMessage::control(encode_framed_message(&msg)?))
+    }
+
+    pub fn queue_video_frame(
+        &mut self,
+        start_time_ticks: u64,
+        duration_ticks: Option<u64>,
+        is_keyframe: bool,
+        payload: Vec<u8>,
+    ) -> Result<ControllerOutput, ProtoError> {
+        self.queue_video_frame_with_hdr_metadata(
+            start_time_ticks,
+            duration_ticks,
+            is_keyframe,
+            payload,
+            None,
+        )
+    }
+
+    /// Like `queue_video_frame`, but attaches ITU-T T.35 dynamic HDR metadata
+    /// (for example HDR10+) to the frame.
+    pub fn queue_video_frame_with_hdr_metadata(
+        &mut self,
+        start_time_ticks: u64,
+        duration_ticks: Option<u64>,
+        is_keyframe: bool,
+        payload: Vec<u8>,
+        hdr_dynamic_metadata: Option<Vec<u8>>,
+    ) -> Result<ControllerOutput, ProtoError> {
+        if self.mode != Some(SessionMode::Remoting) || !self.video_offered {
+            return Err(ProtoError::InvalidSession);
+        }
+        let seq = self.next_video_seq;
+        self.next_video_seq += 1;
+
+        let vf = OspMessage::VideoFrame(VideoFrame {
+            encoding_id: self.video_encoding_id,
+            sequence_number: seq,
+            depends_on: if is_keyframe || seq == 0 { Vec::new() } else { vec![-1] },
+            start_time: start_time_ticks,
+            duration: duration_ticks,
+            payload,
+            video_rotation: None,
+            hdr_dynamic_metadata,
+        });
+        let bytes = encode_framed_message(&vf)?;
+
+        let target = StreamTarget::OrderedMediaStream {
+            epoch_id: self.remote_playback_id,
+            kind: MediaStreamKind::Video,
+            encoding_id: self.video_encoding_id,
+        };
+
+        Ok(ControllerOutput {
+            outbound_messages: vec![OutboundMessage::new(target, bytes)],
+            events: Vec::new(),
+        })
+    }
+
+    /// Queues an `audio-frame` for the audio encoding offered in
+    /// `start_remoting_with_offer`.
+    pub fn queue_audio_frame(
+        &mut self,
+        start_time_ticks: u64,
+        duration_ticks: Option<u64>,
+        payload: Vec<u8>,
+    ) -> Result<OutboundMessage, ProtoError> {
+        let (Some(SessionMode::Remoting), Some(encoding_id)) = (self.mode, self.audio_encoding_id)
+        else {
             return Err(ProtoError::InvalidSession);
         };
-        let msg = OspMessage::PresentationTerminationRequest {
-            request_id: self.alloc_request_id(),
-            presentation_id: "pres-1".to_owned(),
-            reason: 2,
+        let af = OspMessage::AudioFrame(AudioFrame {
+            encoding_id,
+            start_time: start_time_ticks,
+            payload,
+            duration: duration_ticks,
+        });
+        Ok(OutboundMessage::new(
+            StreamTarget::OrderedMediaStream {
+                epoch_id: self.remote_playback_id,
+                kind: MediaStreamKind::Audio,
+                encoding_id,
+            },
+            encode_framed_message(&af)?,
+        ))
+    }
+
+    /// Queues a `data-frame` (for example a still image) for the data encoding
+    /// offered in `start_remoting_with_offer` and returns its sequence number,
+    /// which `RemotePlaybackControls::presented_data_frame` can later refer to.
+    pub fn queue_data_frame(
+        &mut self,
+        start_time_ticks: Option<u64>,
+        payload: Vec<u8>,
+        rotation: Option<u64>,
+        is_prefetch: bool,
+    ) -> Result<QueuedDataFrame, ProtoError> {
+        let (Some(SessionMode::Remoting), Some(encoding_id)) = (self.mode, self.data_encoding_id)
+        else {
+            return Err(ProtoError::InvalidSession);
+        };
+        let seq = self.next_data_seq;
+        self.next_data_seq += 1;
+        let df = OspMessage::DataFrame(DataFrame {
+            encoding_id,
+            sequence_number: Some(seq),
+            start_time: start_time_ticks,
+            duration: None,
+            payload,
+            rotation,
+        });
+        let kind = if is_prefetch { MediaStreamKind::DataPrefetch } else { MediaStreamKind::Data };
+        Ok(QueuedDataFrame {
+            sequence_number: seq,
+            message: OutboundMessage::new(
+                StreamTarget::OrderedMediaStream {
+                    epoch_id: self.remote_playback_id,
+                    kind,
+                    encoding_id,
+                },
+                encode_framed_message(&df)?,
+            ),
+        })
+    }
+
+    pub fn terminate_session(&mut self) -> Result<OutboundMessage, ProtoError> {
+        let Some(mode) = self.mode.take() else {
+            return Err(ProtoError::InvalidSession);
+        };
+        let msg = match mode {
+            SessionMode::Presentation => OspMessage::PresentationTerminationRequest {
+                request_id: self.alloc_request_id(),
+                presentation_id: "pres-1".to_owned(),
+                reason: 2,
+            },
+            SessionMode::Remoting => OspMessage::RemotePlaybackTerminationRequest {
+                request_id: self.alloc_request_id(),
+                remote_playback_id: self.remote_playback_id,
+                reason: 11,
+            },
+            SessionMode::Mirroring => return Err(ProtoError::InvalidSession),
         };
         Ok(OutboundMessage::control(encode_framed_message(&msg)?))
     }
@@ -175,7 +449,38 @@ impl OspControllerEngine {
                         out.events.push(ControllerEvent::PresentationStarted { connection_id });
                     }
                 }
-                OspMessage::PresentationTerminationResponse { .. } => {
+                OspMessage::RemotePlaybackStartResponse { state, remoting, .. } => {
+                    if remoting.as_ref().is_some_and(|r| r.result == OspResult::Success) {
+                        out.events.push(ControllerEvent::SessionStarted {
+                            mode: SessionMode::Remoting,
+                            session_id: self.streaming_session_id,
+                            remote_playback_id: Some(self.remote_playback_id),
+                        });
+                    }
+                    if let Some(st) = state {
+                        out.events.push(ControllerEvent::RemoteStateUpdated(st));
+                    }
+                }
+                OspMessage::RemotePlaybackModifyResponse { state: Some(st), .. }
+                | OspMessage::RemotePlaybackStateEvent { state: st, .. } => {
+                    out.events.push(ControllerEvent::RemoteStateUpdated(st));
+                }
+                OspMessage::StreamingSessionReceiverStatsEvent { mut video, .. } => {
+                    if let Some(vstats) = video.pop() {
+                        let status = vstats
+                            .remote_buffer_status
+                            .unwrap_or(StreamingBufferStatus::EnoughData);
+                        self.last_buffer_status = status;
+                        out.events.push(ControllerEvent::ReceiverStats {
+                            decoded_frames: vstats.cumulative_decoded_frames.unwrap_or(0),
+                            lost_frames: vstats.cumulative_lost_frames.unwrap_or(0),
+                            buffer_status: status,
+                            keyframe_needed: vstats.keyframe_needed.unwrap_or(false),
+                        });
+                    }
+                }
+                OspMessage::PresentationTerminationResponse { .. }
+                | OspMessage::RemotePlaybackTerminationResponse { .. } => {
                     out.events.push(ControllerEvent::SessionTerminated);
                 }
                 _ => {}

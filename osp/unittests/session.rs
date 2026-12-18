@@ -4,13 +4,17 @@
 
 //! Tests for the sans-I/O controller and receiver engines.
 
+use crate::streaming_messages::hdr_remoting_offer;
 use osp::messages::{
     decode_framed_message, encode_framed_message, AuthSpake2PskStatus, AuthStatusResult,
-    ConnectionMessage, OspMessage, UrlAvailability,
+    ConnectionMessage, OspMessage, OspResult, ReceiverStatsVideo, RemotePlaybackControls,
+    RemotePlaybackState, StreamingBufferStatus, StreamingSessionStartResponseParams,
+    UrlAvailability,
 };
 use osp::session::{
-    ControllerAuthenticator, ControllerEvent, OspControllerEngine, OspReceiverConfig,
-    OspReceiverEngine, ProtoError, ReceiverAuthenticator, ReceiverEvent, SessionKey,
+    ControllerAuthenticator, ControllerEvent, MediaStreamKind, OspControllerEngine,
+    OspReceiverConfig, OspReceiverEngine, ProtoError, ReceiverAuthenticator, ReceiverEvent,
+    SessionKey, SessionMode, StreamTarget,
 };
 use rust_gtest_interop::prelude::*;
 
@@ -231,4 +235,124 @@ fn test_capabilities_and_presentation_lifecycle() {
     let rx_term = rx.on_stream_data(2, &term.bytes, false).unwrap();
     let ctrl_term = ctrl.on_stream_data(3, &rx_term.outbound_messages[0].bytes, false).unwrap();
     expect_true!(matches!(ctrl_term.events.as_slice(), [ControllerEvent::SessionTerminated]));
+}
+
+#[gtest(OspTest, ControllerRemotingOfferQueueAndEpochs)]
+fn test_controller_remoting_offer_queue_and_epochs() {
+    let mut ctrl = OspControllerEngine::new();
+    let start = ctrl
+        .start_remoting_with_offer(
+            hdr_remoting_offer(),
+            RemotePlaybackControls { paused: Some(false), ..Default::default() },
+        )
+        .unwrap();
+    expect_eq!(start.target, StreamTarget::ControlStream);
+    expect_eq!(ctrl.active_remote_playback_id(), Some(1));
+
+    let v0 = ctrl
+        .queue_video_frame_with_hdr_metadata(0, Some(3_000), true, vec![0x65], Some(vec![9]))
+        .unwrap();
+    expect_eq!(
+        v0.outbound_messages[0].target,
+        StreamTarget::OrderedMediaStream {
+            epoch_id: 1,
+            kind: MediaStreamKind::Video,
+            encoding_id: 20,
+        }
+    );
+
+    let a0 = ctrl.queue_audio_frame(0, Some(960), vec![0x11]).unwrap();
+    expect_eq!(
+        a0.target,
+        StreamTarget::OrderedMediaStream {
+            epoch_id: 1,
+            kind: MediaStreamKind::Audio,
+            encoding_id: 10,
+        }
+    );
+
+    let d_active = ctrl.queue_data_frame(Some(1_000), vec![1], Some(90), false).unwrap();
+    expect_eq!(d_active.sequence_number, 0);
+    expect_eq!(
+        d_active.message.target,
+        StreamTarget::OrderedMediaStream {
+            epoch_id: 1,
+            kind: MediaStreamKind::Data,
+            encoding_id: 30,
+        }
+    );
+    let d_prefetch = ctrl.queue_data_frame(None, vec![2], None, true).unwrap();
+    expect_eq!(d_prefetch.sequence_number, 1);
+    expect_eq!(
+        d_prefetch.message.target,
+        StreamTarget::OrderedMediaStream {
+            epoch_id: 1,
+            kind: MediaStreamKind::DataPrefetch,
+            encoding_id: 30,
+        }
+    );
+
+    // Pause keeps epoch 1; seek bumps epoch to 2.
+    let _pause = ctrl
+        .modify_remote_playback(RemotePlaybackControls { paused: Some(true), ..Default::default() })
+        .unwrap();
+    expect_eq!(ctrl.active_remote_playback_id(), Some(1));
+    let _seek = ctrl
+        .modify_remote_playback(RemotePlaybackControls { seek: Some(12.5), ..Default::default() })
+        .unwrap();
+    expect_eq!(ctrl.active_remote_playback_id(), Some(2));
+
+    let start_resp = encode_framed_message(&OspMessage::RemotePlaybackStartResponse {
+        request_id: 1,
+        state: Some(RemotePlaybackState { position: Some(12.5), ..Default::default() }),
+        remoting: Some(StreamingSessionStartResponseParams {
+            result: OspResult::Success,
+            stream_requests: Vec::new(),
+            desired_stats_interval_us: 250_000,
+        }),
+    })
+    .unwrap();
+    let start_ev = ctrl.on_stream_data(3, &start_resp, false).unwrap().events;
+    expect_eq!(start_ev.len(), 2);
+    expect_true!(matches!(
+        start_ev[0],
+        ControllerEvent::SessionStarted {
+            mode: SessionMode::Remoting,
+            session_id: 1,
+            remote_playback_id: Some(2),
+        }
+    ));
+
+    let stats = encode_framed_message(&OspMessage::StreamingSessionReceiverStatsEvent {
+        streaming_session_id: 1,
+        system_time_us: 500,
+        audio: Vec::new(),
+        video: vec![ReceiverStatsVideo {
+            encoding_id: 20,
+            cumulative_decoded_frames: Some(42),
+            cumulative_lost_frames: Some(1),
+            remote_buffer_status: Some(StreamingBufferStatus::TooMuchData),
+            keyframe_needed: Some(true),
+            ..Default::default()
+        }],
+    })
+    .unwrap();
+    let stats_ev = ctrl.on_stream_data(3, &stats, false).unwrap().events;
+    expect_eq!(ctrl.receiver_buffer_status(), StreamingBufferStatus::TooMuchData);
+    expect_true!(matches!(
+        stats_ev.as_slice(),
+        [ControllerEvent::ReceiverStats {
+            decoded_frames: 42,
+            lost_frames: 1,
+            buffer_status: StreamingBufferStatus::TooMuchData,
+            keyframe_needed: true,
+        }]
+    ));
+
+    let term = ctrl.terminate_session().unwrap();
+    let (decoded_term, _) = decode_framed_message(&term.bytes).unwrap();
+    expect_true!(matches!(
+        decoded_term,
+        OspMessage::RemotePlaybackTerminationRequest { remote_playback_id: 2, .. }
+    ));
 }
