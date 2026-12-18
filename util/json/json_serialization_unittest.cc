@@ -231,6 +231,58 @@ TEST_P(JsonSerializationTest, EdgeCaseValuesRoundTrip) {
   EXPECT_TRUE(value["items"][2].isNull());
 }
 
+TEST_P(JsonSerializationTest, RejectsTrailingCommas) {
+  AssertError(Parse(R"({"a": 1,})"), Error::Code::kJsonParseError);
+  AssertError(Parse("[1, 2,]"), Error::Code::kJsonParseError);
+}
+
+TEST_P(JsonSerializationTest, RejectsComments) {
+  AssertError(Parse(R"(/* comment */ {"a": 1})"), Error::Code::kJsonParseError);
+  AssertError(Parse("// comment\n{\"a\": 1}"), Error::Code::kJsonParseError);
+}
+
+TEST_P(JsonSerializationTest, RejectsDuplicateObjectKeys) {
+  AssertError(Parse(R"({"a": 1, "a": 2})"), Error::Code::kJsonParseError);
+  AssertError(Parse(R"({"outer": {"x": true, "x": false}})"),
+              Error::Code::kJsonParseError);
+  // The duplicates do not have to be next to each other.
+  AssertError(Parse(R"({"a": 1, "b": 2, "a": 3})"),
+              Error::Code::kJsonParseError);
+  AssertError(Parse(R"({"a": {"b": 1}, "a": 2})"),
+              Error::Code::kJsonParseError);
+}
+
+// A key only has to be unique within its own object. Parent, child, and
+// sibling objects can use the same key.
+TEST_P(JsonSerializationTest, AllowsSameKeyInDifferentObjects) {
+  const auto actual = Parse(R"({"a": {"a": 1, "b": {"a": 2}}, "b": {"a": 3}, )"
+                            R"("c": [{"a": 4}, {"a": 5}]})");
+
+  ASSERT_TRUE(actual.is_value());
+  const json::Value& value = actual.value();
+  EXPECT_EQ(value["a"]["a"].asInt(), 1);
+  EXPECT_EQ(value["a"]["b"]["a"].asInt(), 2);
+  EXPECT_EQ(value["b"]["a"].asInt(), 3);
+  ASSERT_EQ(value["c"].size(), 2u);
+  EXPECT_EQ(value["c"][0]["a"].asInt(), 4);
+  EXPECT_EQ(value["c"][1]["a"].asInt(), 5);
+}
+
+#if defined(USE_JSON_SERDE)
+TEST(JsonSerializationSerdeTest, StringifyRejectsInvalidUtf8) {
+  constexpr std::string_view kInvalidUtf8 = "\xff\xfe";
+  AssertError(
+      json::internal::Stringify(json::Value(kInvalidUtf8), JsonBackend::kSerde),
+      Error::Code::kJsonWriteError);
+
+  constexpr std::string_view kInvalidKey = "\xc0\xaf";
+  json::Value obj(json::ValueType::kObject);
+  obj[kInvalidKey] = "val";
+  AssertError(json::internal::Stringify(obj, JsonBackend::kSerde),
+              Error::Code::kJsonWriteError);
+}
+#endif  // defined(USE_JSON_SERDE)
+
 #if defined(USE_JSON_SERDE)
 INSTANTIATE_TEST_SUITE_P(All,
                          JsonSerializationTest,

@@ -29,7 +29,10 @@ mod ffi {
         fn end_array(self: Pin<&mut ValueBuilder>);
 
         fn begin_object(self: Pin<&mut ValueBuilder>);
-        fn set_object_key(self: Pin<&mut ValueBuilder>, key: &str);
+        // Returns false if the object already has `key`, which makes the
+        // document invalid.
+        #[must_use]
+        fn set_object_key(self: Pin<&mut ValueBuilder>, key: &str) -> bool;
         fn end_object(self: Pin<&mut ValueBuilder>);
 
         fn visit_node(self: Pin<&mut ValueVisitor>, writer: &mut SerdeJsonWriter) -> bool;
@@ -49,11 +52,13 @@ mod ffi {
         fn write_i64(writer: &mut SerdeJsonWriter, val: i64);
         fn write_u64(writer: &mut SerdeJsonWriter, val: u64);
         fn write_f64(writer: &mut SerdeJsonWriter, val: f64);
-        fn write_str(writer: &mut SerdeJsonWriter, val: &str);
+        // write_str() and write_object_key() return false if the bytes are
+        // not valid UTF-8. The caller must then stop writing.
+        fn write_str(writer: &mut SerdeJsonWriter, val: &[u8]) -> bool;
         fn write_array_start(writer: &mut SerdeJsonWriter);
         fn write_array_end(writer: &mut SerdeJsonWriter);
         fn write_object_start(writer: &mut SerdeJsonWriter);
-        fn write_object_key(writer: &mut SerdeJsonWriter, key: &str);
+        fn write_object_key(writer: &mut SerdeJsonWriter, key: &[u8]) -> bool;
         fn write_object_end(writer: &mut SerdeJsonWriter);
 
         fn decode_json_to_builder(
@@ -77,6 +82,8 @@ pub struct SerdeJsonWriter {
     indent_level: usize,
     needs_comma_stack: Vec<bool>,
     is_object_key_pending: bool,
+    // The first error hit while writing, if any.
+    error_msg: Option<&'static str>,
 }
 
 impl SerdeJsonWriter {
@@ -87,6 +94,7 @@ impl SerdeJsonWriter {
             indent_level: 0,
             needs_comma_stack: Vec::new(),
             is_object_key_pending: false,
+            error_msg: None,
         }
     }
 
@@ -115,6 +123,54 @@ impl SerdeJsonWriter {
     fn indent(&mut self) {
         for _ in 0..self.indent_level {
             self.buffer.push_str("   ");
+        }
+    }
+
+    fn try_write_str(&mut self, val: &[u8]) -> Result<(), &'static str> {
+        let s = std::str::from_utf8(val).map_err(|_| "String contains invalid UTF-8")?;
+        let encoded = serde_json_lenient::to_string(s).map_err(|_| "Failed to encode string")?;
+        self.write_prefix_for_value();
+        self.buffer.push_str(&encoded);
+        Ok(())
+    }
+
+    fn try_write_object_key(&mut self, key: &[u8]) -> Result<(), &'static str> {
+        let s = std::str::from_utf8(key).map_err(|_| "Object key contains invalid UTF-8")?;
+        let encoded =
+            serde_json_lenient::to_string(s).map_err(|_| "Failed to encode object key")?;
+        if let Some(needs_comma) = self.needs_comma_stack.last_mut() {
+            if *needs_comma {
+                self.buffer.push(',');
+            } else {
+                *needs_comma = true;
+            }
+            if self.pretty {
+                self.buffer.push('\n');
+                self.indent();
+            }
+        }
+        self.buffer.push_str(&encoded);
+        if self.pretty {
+            self.buffer.push_str(": ");
+        } else {
+            self.buffer.push(':');
+        }
+        self.is_object_key_pending = true;
+        Ok(())
+    }
+
+    // Converts `result` to the bool that the write functions return to C++,
+    // and keeps the first error for encode_json() to report. The error has to
+    // be stored here because a Result cannot be returned to C++: cxx turns an
+    // Err into a C++ exception, and Open Screen is built without exceptions.
+    #[must_use]
+    fn report(&mut self, result: Result<(), &'static str>) -> bool {
+        match result {
+            Ok(()) => true,
+            Err(msg) => {
+                self.error_msg.get_or_insert(msg);
+                false
+            }
         }
     }
 }
@@ -152,13 +208,9 @@ fn write_f64(writer: &mut SerdeJsonWriter, val: f64) {
     }
 }
 
-fn write_str(writer: &mut SerdeJsonWriter, val: &str) {
-    writer.write_prefix_for_value();
-    if let Ok(encoded) = serde_json_lenient::to_string(val) {
-        writer.buffer.push_str(&encoded);
-    } else {
-        writer.buffer.push_str("\"\"");
-    }
+fn write_str(writer: &mut SerdeJsonWriter, val: &[u8]) -> bool {
+    let result = writer.try_write_str(val);
+    writer.report(result)
 }
 
 fn write_array_start(writer: &mut SerdeJsonWriter) {
@@ -185,29 +237,9 @@ fn write_object_start(writer: &mut SerdeJsonWriter) {
     writer.needs_comma_stack.push(false);
 }
 
-fn write_object_key(writer: &mut SerdeJsonWriter, key: &str) {
-    if let Some(needs_comma) = writer.needs_comma_stack.last_mut() {
-        if *needs_comma {
-            writer.buffer.push(',');
-        } else {
-            *needs_comma = true;
-        }
-        if writer.pretty {
-            writer.buffer.push('\n');
-            writer.indent();
-        }
-    }
-    if let Ok(encoded) = serde_json_lenient::to_string(key) {
-        writer.buffer.push_str(&encoded);
-    } else {
-        writer.buffer.push_str("\"\"");
-    }
-    if writer.pretty {
-        writer.buffer.push_str(": ");
-    } else {
-        writer.buffer.push(':');
-    }
-    writer.is_object_key_pending = true;
+fn write_object_key(writer: &mut SerdeJsonWriter, key: &[u8]) -> bool {
+    let result = writer.try_write_object_key(key);
+    writer.report(result)
 }
 
 fn write_object_end(writer: &mut SerdeJsonWriter) {
@@ -231,7 +263,7 @@ fn encode_json(
         *output = writer.buffer;
         true
     } else {
-        *error_msg = "Serialization traversal failed".to_string();
+        *error_msg = writer.error_msg.unwrap_or("Serialization traversal failed").to_string();
         false
     }
 }
@@ -356,7 +388,9 @@ impl<'de, 'a, 'b> Visitor<'de> for KeyVisitor<'a, 'b> {
     where
         E: de::Error,
     {
-        self.builder.as_mut().set_object_key(v);
+        if !self.builder.as_mut().set_object_key(v) {
+            return Err(E::custom("duplicate object key"));
+        }
         Ok(())
     }
 }
@@ -388,6 +422,8 @@ fn decode_json_to_builder(
         false, // allow_vert_tab
         false, // allow_x_escapes
     ));
+    deserializer.set_ignore_trailing_commas(false);
+    deserializer.set_allow_comments(false);
 
     let result = deserializer.deserialize_any(JsonVisitor { builder: &mut builder });
     match result.and(deserializer.end()) {

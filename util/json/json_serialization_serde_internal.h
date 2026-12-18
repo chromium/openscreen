@@ -37,7 +37,10 @@ class ValueBuilder {
   void end_array();
 
   void begin_object();
-  void set_object_key(::rust::Str key);
+  // Sets the key of the next value added to the innermost object. Returns
+  // true on success. Returns false, and leaves the object unchanged, if the
+  // object already has `key` or the innermost container is not an object.
+  [[nodiscard]] bool set_object_key(::rust::Str key);
   void end_object();
 
   Value TakeValue();

@@ -6,6 +6,8 @@
 #error "USE_JSON_SERDE not defined for json_serialization_serde.cc"
 #endif
 
+#include <cstddef>
+#include <string_view>
 #include <utility>
 
 #include "util/json/json_serialization_internal.h"
@@ -13,6 +15,17 @@
 #include "util/json/serde_json.rs.h"
 
 namespace openscreen::json {
+
+namespace {
+
+// Returns a view of the bytes of `str` to pass to Rust. Unlike ::rust::Str,
+// the bytes do not have to be valid UTF-8.
+::rust::Slice<const uint8_t> ToRustBytes(std::string_view str) {
+  return ::rust::Slice<const uint8_t>(
+      reinterpret_cast<const uint8_t*>(str.data()), str.size());
+}
+
+}  // namespace
 
 namespace internal {
 
@@ -23,10 +36,9 @@ ErrorOr<Value> ParseWithSerde(std::string_view document) {
 
   serde::ValueBuilder builder;
   ::rust::String error_msg;
-  ::rust::Slice<const uint8_t> slice(
-      reinterpret_cast<const uint8_t*>(document.data()), document.size());
 
-  if (!serde::decode_json_to_builder(slice, builder, error_msg)) {
+  if (!serde::decode_json_to_builder(ToRustBytes(document), builder,
+                                     error_msg)) {
     return ErrorOr<Value>(Error::Code::kJsonParseError, std::string(error_msg));
   }
 
@@ -116,10 +128,16 @@ void ValueBuilder::begin_object() {
   stack_.push_back(StackEntry{StackEntry::Type::kObject, target, ""});
 }
 
-void ValueBuilder::set_object_key(::rust::Str key) {
+bool ValueBuilder::set_object_key(::rust::Str key) {
   if (!stack_.empty() && stack_.back().type == StackEntry::Type::kObject) {
-    stack_.back().pending_key = std::string(key.data(), key.size());
+    const std::string_view key_sv(key.data(), key.size());
+    if (stack_.back().container->isMember(key_sv)) {
+      return false;
+    }
+    stack_.back().pending_key = std::string(key_sv);
+    return true;
   }
+  return false;
 }
 
 void ValueBuilder::end_object() {
@@ -156,9 +174,11 @@ bool ValueVisitor::VisitValue(const Value& val, SerdeJsonWriter& writer) {
     case ValueType::kString: {
       const char* begin = nullptr;
       const char* end = nullptr;
-      val.getString(&begin, &end);
-      write_str(writer, ::rust::Str(begin, end - begin));
-      return true;
+      if (!val.getString(&begin, &end) || !begin || end < begin) {
+        return false;
+      }
+      return write_str(writer, ToRustBytes(std::string_view(
+                                   begin, static_cast<size_t>(end - begin))));
     }
     case ValueType::kBoolean:
       write_bool(writer, val.asBool());
@@ -177,7 +197,9 @@ bool ValueVisitor::VisitValue(const Value& val, SerdeJsonWriter& writer) {
       write_object_start(writer);
       const auto member_names = val.getMemberNames();
       for (const auto& name : member_names) {
-        write_object_key(writer, ::rust::Str(name.data(), name.size()));
+        if (!write_object_key(writer, ToRustBytes(name))) {
+          return false;
+        }
         if (!VisitValue(val[name], writer)) {
           return false;
         }
