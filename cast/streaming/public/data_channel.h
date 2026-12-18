@@ -33,6 +33,10 @@ class DataChannel {
     // Called when the channel's write buffer has space again
     // after a previous `Send()` failed with `kInsufficientBuffer`.
     virtual void OnWriteReady() = 0;
+
+    // Called before `OnStateChange(kClosed)` when the underlying transport
+    // stream aborts or errors rather than closing gracefully.
+    virtual void OnChannelError(const Error& error) {}
   };
 
   virtual ~DataChannel() = default;
@@ -45,8 +49,12 @@ class DataChannel {
   //   kParameterInvalid   - `data` exceeds the maximum message size.
   [[nodiscard]] virtual Error Send(ByteView data) = 0;
 
-  // Close the channel.
+  // Close the channel gracefully.
   virtual void Close() = 0;
+
+  // Abort the channel immediately by resetting the underlying transport
+  // stream without flushing queued data.
+  virtual void Abort() { Close(); }
 
   // Get the channel label. The returned view is valid until the next call into
   // this DataChannel or until the channel is destroyed, whichever comes first.

@@ -45,6 +45,14 @@ void DataChannelImpl::Close() {
   }
 }
 
+void DataChannelImpl::Abort() {
+  if (stream_) {
+    stream_->Abort();
+  } else {
+    Close();
+  }
+}
+
 std::string_view DataChannelImpl::label() const {
   return stream_ ? stream_->label() : cached_label_;
 }
@@ -84,6 +92,12 @@ void DataChannelImpl::OnStateChange(DataChannel::State state) {
 void DataChannelImpl::OnWriteReady() {
   if (delegate_) {
     delegate_->OnWriteReady();
+  }
+}
+
+void DataChannelImpl::OnChannelError(const Error& error) {
+  if (delegate_) {
+    delegate_->OnChannelError(error);
   }
 }
 

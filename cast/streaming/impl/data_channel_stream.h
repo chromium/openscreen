@@ -26,6 +26,7 @@ class DataChannelStream final : public WebTransportStream::Delegate {
     virtual void OnMessage(ByteView data) = 0;
     virtual void OnStateChange(DataChannel::State state) = 0;
     virtual void OnWriteReady() = 0;
+    virtual void OnChannelError(const Error& error) = 0;
     virtual void OnDestroyed() = 0;
   };
 
@@ -63,6 +64,7 @@ class DataChannelStream final : public WebTransportStream::Delegate {
 
   [[nodiscard]] Error Send(ByteView data);
   void Close();
+  void Abort();
 
   std::string_view label() const { return label_; }
   DataChannel::State state() const { return state_; }
@@ -94,6 +96,7 @@ class DataChannelStream final : public WebTransportStream::Delegate {
   };
 
   void ProcessIncomingData();
+  void CloseInternal(bool abort);
 
   // Per-state parser steps. Each consumes from `reader` and, on success,
   // advances `read_offset_` before invoking any delegate callback.

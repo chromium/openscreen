@@ -62,8 +62,12 @@ class WebTransportStream {
   // buffered or sent.
   [[nodiscard]] virtual bool Write(ByteView data) = 0;
 
-  // Closes the stream.
+  // Closes the stream gracefully (sends FIN).
   virtual void Close() = 0;
+
+  // Aborts the stream immediately without waiting for buffered data. Subclasses
+  // reset both directions on the underlying transport when supported.
+  virtual void Abort() { Close(); }
 };
 
 // Represents a WebTransport session established between a client and a server.

@@ -115,6 +115,13 @@ void QuicheWebTransportStream::Close() {
   }
 }
 
+void QuicheWebTransportStream::Abort() {
+  if (stream_) {
+    stream_->ResetWithUserCode(0);
+    stream_->SendStopSending(0);
+  }
+}
+
 void QuicheWebTransportStream::OnCanRead() {
   if (!delegate_ || !stream_) {
     return;

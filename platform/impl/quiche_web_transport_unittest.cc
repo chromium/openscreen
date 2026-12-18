@@ -39,7 +39,16 @@ class TestStreamDelegate : public WebTransportStream::Delegate {
   }
 
   void OnClose(WebTransportStream* stream) override {}
-  void OnError(WebTransportStream* stream, const Error& error) override {}
+  void OnError(WebTransportStream* stream, const Error& error) override {
+    if (error_promise_) {
+      error_promise_->set_value(error);
+      error_promise_.reset();
+    }
+  }
+
+  void SetErrorPromise(std::promise<Error> promise) {
+    error_promise_ = std::move(promise);
+  }
 
   void OnDestroyed(WebTransportStream* stream) override {
     destroyed_count_++;
@@ -53,6 +62,7 @@ class TestStreamDelegate : public WebTransportStream::Delegate {
 
  private:
   std::optional<std::promise<std::string>> read_promise_;
+  std::optional<std::promise<Error>> error_promise_;
   std::vector<uint8_t> received_data_;
   int destroyed_count_ = 0;
   const WebTransportStream* destroyed_stream_ = nullptr;
@@ -301,6 +311,140 @@ TEST_F(QuicheWebTransportTest, ConnectAndExchangeData) {
   EXPECT_EQ(client_stream_delegate.destroyed_stream(), client_stream);
   EXPECT_EQ(server_stream_delegate.destroyed_count(), 1);
   EXPECT_EQ(server_stream_delegate.destroyed_stream(), server_stream);
+}
+
+TEST_F(QuicheWebTransportTest, AbortStreamPreservesSession) {
+  TaskRunner& task_runner = GetTaskRunner();
+
+  auto server = RunOnTaskRunner(
+      task_runner, [&]() { return WebTransportServer::Create(task_runner); });
+  ASSERT_NE(server, nullptr);
+  std::promise<std::unique_ptr<WebTransportSession>> server_session_promise;
+  auto server_session_future = server_session_promise.get_future();
+  TestServerDelegate server_delegate(std::move(server_session_promise));
+  RunOnTaskRunner(task_runner,
+                  [&]() { server->SetDelegate(&server_delegate); });
+
+  const uint16_t port = RunOnTaskRunner(task_runner, [&]() {
+    return server->Start(IPEndpoint{IPAddress::kV4LoopbackAddress(), 0});
+  });
+  ASSERT_NE(port, 0);
+  const std::string fingerprint = RunOnTaskRunner(
+      task_runner, [&]() { return server->GetCertificateFingerprint(); });
+  ASSERT_FALSE(fingerprint.empty());
+
+  auto client = RunOnTaskRunner(
+      task_runner, [&]() { return WebTransportClient::Create(task_runner); });
+  ASSERT_NE(client, nullptr);
+  std::promise<std::unique_ptr<WebTransportSession>> client_session_promise;
+  auto client_session_future = client_session_promise.get_future();
+  WebTransportOptions options;
+  options.server_certificate_hashes.push_back(fingerprint);
+  RunOnTaskRunner(task_runner, [&]() {
+    client->Connect(
+        std::format("https://127.0.0.1:{}/abort", port), options,
+        [&client_session_promise](
+            ErrorOr<std::unique_ptr<WebTransportSession>> session) {
+          client_session_promise.set_value(
+              session.is_value() ? std::move(session.value()) : nullptr);
+        });
+  });
+
+  ASSERT_EQ(client_session_future.wait_for(kTestTimeout),
+            std::future_status::ready);
+  auto client_session = client_session_future.get();
+  ASSERT_NE(client_session, nullptr);
+  ASSERT_EQ(server_session_future.wait_for(kTestTimeout),
+            std::future_status::ready);
+  auto server_session = server_session_future.get();
+  ASSERT_NE(server_session, nullptr);
+
+  TestSessionDelegate client_session_delegate;
+  RunOnTaskRunner(task_runner, [&]() {
+    client_session->SetDelegate(&client_session_delegate);
+  });
+
+  // Open stream 1, exchange one ping so the server sees it, then abort it.
+  std::promise<WebTransportStream*> server_stream1_promise;
+  auto server_stream1_future = server_stream1_promise.get_future();
+  server_delegate.session_delegate().SetIncomingStreamPromise(
+      std::move(server_stream1_promise));
+
+  std::unique_ptr<WebTransportStream> client_stream1;
+  RunOnTaskRunner(task_runner, [&]() {
+    client_stream1 = std::move(client_session->CreateOutgoingStream().value());
+    EXPECT_TRUE(client_stream1->Write(
+        ByteView(reinterpret_cast<const uint8_t*>("hi"), 2)));
+  });
+  ASSERT_EQ(server_stream1_future.wait_for(kTestTimeout),
+            std::future_status::ready);
+  WebTransportStream* server_stream1 = server_stream1_future.get();
+  ASSERT_NE(server_stream1, nullptr);
+
+  std::promise<std::string> s1_read_promise;
+  auto s1_read_future = s1_read_promise.get_future();
+  std::promise<Error> s1_error_promise;
+  auto s1_error_future = s1_error_promise.get_future();
+  TestStreamDelegate s1_delegate(std::move(s1_read_promise));
+  s1_delegate.SetErrorPromise(std::move(s1_error_promise));
+  RunOnTaskRunner(task_runner,
+                  [&]() { server_stream1->SetDelegate(&s1_delegate); });
+  ASSERT_EQ(s1_read_future.wait_for(kTestTimeout), std::future_status::ready);
+  EXPECT_EQ(s1_read_future.get(), "hi");
+
+  RunOnTaskRunner(task_runner, [&]() { client_stream1->Abort(); });
+  ASSERT_EQ(s1_error_future.wait_for(kTestTimeout), std::future_status::ready);
+  EXPECT_FALSE(s1_error_future.get().ok());
+
+  // Session stays open for subsequent streams.
+  std::promise<WebTransportStream*> server_stream2_promise;
+  auto server_stream2_future = server_stream2_promise.get_future();
+  server_delegate.session_delegate().SetIncomingStreamPromise(
+      std::move(server_stream2_promise));
+
+  std::unique_ptr<WebTransportStream> client_stream2;
+  RunOnTaskRunner(task_runner, [&]() {
+    client_stream2 = std::move(client_session->CreateOutgoingStream().value());
+    EXPECT_TRUE(client_stream2->Write(
+        ByteView(reinterpret_cast<const uint8_t*>("next"), 4)));
+  });
+  ASSERT_EQ(server_stream2_future.wait_for(kTestTimeout),
+            std::future_status::ready);
+  WebTransportStream* server_stream2 = server_stream2_future.get();
+  std::promise<std::string> s2_read_promise;
+  auto s2_read_future = s2_read_promise.get_future();
+  TestStreamDelegate s2_delegate(std::move(s2_read_promise));
+  RunOnTaskRunner(task_runner,
+                  [&]() { server_stream2->SetDelegate(&s2_delegate); });
+  ASSERT_EQ(s2_read_future.wait_for(kTestTimeout), std::future_status::ready);
+  EXPECT_EQ(s2_read_future.get(), "next");
+
+  std::promise<Error> client_close_promise;
+  auto client_close_future = client_close_promise.get_future();
+  client_session_delegate.SetSessionClosedPromise(
+      std::move(client_close_promise));
+  std::promise<Error> server_close_promise;
+  auto server_close_future = server_close_promise.get_future();
+  server_delegate.session_delegate().SetSessionClosedPromise(
+      std::move(server_close_promise));
+  RunOnTaskRunner(task_runner, [&]() {
+    client_session->Close(Error::None());
+    server_session->Close(Error::None());
+  });
+  ASSERT_EQ(client_close_future.wait_for(kTestTimeout),
+            std::future_status::ready);
+  ASSERT_EQ(server_close_future.wait_for(kTestTimeout),
+            std::future_status::ready);
+
+  RunOnTaskRunner(task_runner, [&]() {
+    client_stream1.reset();
+    client_stream2.reset();
+    client_session.reset();
+    server_session.reset();
+    client.reset();
+    server->Stop();
+    server.reset();
+  });
 }
 
 }  // namespace

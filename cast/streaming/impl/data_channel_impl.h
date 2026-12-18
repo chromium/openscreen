@@ -23,6 +23,7 @@ class DataChannelImpl final : public DataChannel,
   // DataChannel overrides.
   Error Send(ByteView data) override;
   void Close() override;
+  void Abort() override;
   std::string_view label() const override;
   State state() const override;
   void SetDelegate(DataChannel::Delegate* delegate) override;
@@ -31,6 +32,7 @@ class DataChannelImpl final : public DataChannel,
   void OnMessage(ByteView data) override;
   void OnStateChange(DataChannel::State state) override;
   void OnWriteReady() override;
+  void OnChannelError(const Error& error) override;
   void OnDestroyed() override;
 
  private:

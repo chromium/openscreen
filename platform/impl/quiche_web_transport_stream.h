@@ -38,6 +38,7 @@ class QuicheWebTransportStream : public WebTransportStream {
   void SetDelegate(Delegate* delegate) override;
   bool Write(ByteView data) override;
   void Close() override;
+  void Abort() override;
 
   // Called when the parent session is destroyed.
   void OnSessionDestroyed();

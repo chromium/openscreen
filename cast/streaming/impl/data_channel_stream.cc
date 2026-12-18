@@ -80,6 +80,14 @@ Error DataChannelStream::Send(ByteView data) {
 }
 
 void DataChannelStream::Close() {
+  CloseInternal(/*abort=*/false);
+}
+
+void DataChannelStream::Abort() {
+  CloseInternal(/*abort=*/true);
+}
+
+void DataChannelStream::CloseInternal(bool abort) {
   if (state_ == DataChannel::State::kClosed ||
       state_ == DataChannel::State::kClosing) {
     return;
@@ -93,8 +101,18 @@ void DataChannelStream::Close() {
     }
   }
 
-  if (stream_) {
+  if (abort) {
+    read_buffer_.clear();
+    read_offset_ = 0;
+    parse_state_ = ParseState::kError;
+    if (stream_) {
+      stream_->Abort();
+    }
+  } else if (stream_) {
     stream_->Close();
+  }
+  if (!weak_this) {
+    return;
   }
 
   state_ = DataChannel::State::kClosed;
@@ -137,7 +155,23 @@ void DataChannelStream::OnClose(WebTransportStream* stream) {
 
 void DataChannelStream::OnError(WebTransportStream* stream,
                                 const Error& error) {
-  Close();
+  if (state_ == DataChannel::State::kClosed ||
+      state_ == DataChannel::State::kClosing) {
+    return;
+  }
+  read_buffer_.clear();
+  read_offset_ = 0;
+  parse_state_ = ParseState::kError;
+  state_ = DataChannel::State::kClosing;
+
+  WeakPtr<DataChannelStream> weak_this = weak_factory_.GetWeakPtr();
+  if (delegate_) {
+    delegate_->OnChannelError(error);
+    if (!weak_this) {
+      return;
+    }
+  }
+  OnClose(stream);
 }
 
 void DataChannelStream::OnWriteReady(WebTransportStream* stream) {

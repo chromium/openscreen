@@ -41,6 +41,7 @@ class FakeWebTransportStream : public WebTransportStream {
   }
 
   void SetPeer(FakeWebTransportStream* peer) { peer_ = peer; }
+  void SetAbortedFlag(bool* flag) { aborted_out_ = flag; }
 
   void SetDelegate(Delegate* delegate) override {
     delegate_ = delegate;
@@ -59,10 +60,26 @@ class FakeWebTransportStream : public WebTransportStream {
   }
 
   void Close() override {
+    closed_ = true;
     if (peer_) {
       peer_->NotifyClose();
     }
   }
+
+  void Abort() override {
+    aborted_ = true;
+    if (aborted_out_) {
+      *aborted_out_ = true;
+    }
+    if (peer_) {
+      peer_->NotifyError(
+          Error(Error::Code::kConnectionFailed, "Stream aborted by peer"));
+    }
+  }
+
+  bool closed() const { return closed_; }
+  bool aborted() const { return aborted_; }
+  bool has_delegate() const { return delegate_ != nullptr; }
 
   void SetWriteBlocked(bool blocked) {
     write_blocked_ = blocked;
@@ -90,10 +107,19 @@ class FakeWebTransportStream : public WebTransportStream {
     }
   }
 
+  void NotifyError(const Error& error) {
+    if (delegate_) {
+      delegate_->OnError(this, error);
+    }
+  }
+
  private:
   FakeWebTransportStream* peer_;
   Delegate* delegate_ = nullptr;
   bool write_blocked_ = false;
+  bool closed_ = false;
+  bool aborted_ = false;
+  bool* aborted_out_ = nullptr;
   std::vector<uint8_t> incoming_buffer_;
 };
 
@@ -122,6 +148,7 @@ class MockChannelDelegate : public DataChannel::Delegate {
   MOCK_METHOD(void, OnMessage, (ByteView data), (override));
   MOCK_METHOD(void, OnStateChange, (DataChannel::State state), (override));
   MOCK_METHOD(void, OnWriteReady, (), (override));
+  MOCK_METHOD(void, OnChannelError, (const Error& error), (override));
 };
 
 class DataChannelTest : public ::testing::Test {
@@ -839,6 +866,204 @@ TEST_F(DataChannelTest,
   EXPECT_CALL(server_delegate, OnStateChange(DataChannel::State::kClosing));
   EXPECT_CALL(server_delegate, OnStateChange(DataChannel::State::kClosed));
   server_channel->Close();
+}
+
+TEST_F(DataChannelTest, AbortCallsStreamAbortAndNotifiesPeerOnError) {
+  StrictMock<MockChannelDelegate> client_delegate;
+  StrictMock<MockChannelDelegate> server_delegate;
+  std::unique_ptr<DataChannel> server_channel;
+
+  bool client_aborted = false;
+  auto client_stream = std::make_unique<FakeWebTransportStream>();
+  client_stream->SetAbortedFlag(&client_aborted);
+  auto server_stream = std::make_unique<FakeWebTransportStream>();
+  client_stream->SetPeer(server_stream.get());
+  server_stream->SetPeer(client_stream.get());
+
+  EXPECT_CALL(*client_session_raw_, CreateOutgoingStream()).WillOnce([&]() {
+    return ErrorOr<std::unique_ptr<WebTransportStream>>(
+        std::move(client_stream));
+  });
+  EXPECT_CALL(server_session_visitor_, OnNewInputChannel(_))
+      .WillOnce([&](std::unique_ptr<DataChannel> channel) {
+        server_channel = std::move(channel);
+      });
+
+  auto client_channel =
+      client_data_session_->CreateOutgoingDataChannel("vid-1");
+  ASSERT_NE(client_channel, nullptr);
+  EXPECT_CALL(client_delegate, OnStateChange(DataChannel::State::kOpen));
+  client_channel->SetDelegate(&client_delegate);
+
+  server_data_session_->OnIncomingStream(server_stream.get());
+  ASSERT_NE(server_channel, nullptr);
+  EXPECT_CALL(server_delegate, OnStateChange(DataChannel::State::kOpen));
+  server_channel->SetDelegate(&server_delegate);
+
+  {
+    ::testing::InSequence seq;
+    EXPECT_CALL(client_delegate, OnStateChange(DataChannel::State::kClosing));
+    EXPECT_CALL(server_delegate, OnChannelError(_));
+    EXPECT_CALL(server_delegate, OnStateChange(DataChannel::State::kClosed));
+    EXPECT_CALL(client_delegate, OnStateChange(DataChannel::State::kClosed));
+  }
+  client_channel->Abort();
+  EXPECT_TRUE(client_aborted);
+}
+
+TEST_F(DataChannelTest, OnErrorIgnoredAfterCloseAndDuringClosing) {
+  StrictMock<MockChannelDelegate> delegate;
+  auto stream = std::make_unique<FakeWebTransportStream>();
+  auto* stream_ptr = stream.get();
+
+  EXPECT_CALL(*client_session_raw_, CreateOutgoingStream()).WillOnce([&]() {
+    return ErrorOr<std::unique_ptr<WebTransportStream>>(std::move(stream));
+  });
+
+  auto channel = client_data_session_->CreateOutgoingDataChannel("ctrl");
+  ASSERT_NE(channel, nullptr);
+  EXPECT_CALL(delegate, OnStateChange(DataChannel::State::kOpen));
+  channel->SetDelegate(&delegate);
+
+  // Re-entrant OnError() while kClosing must be ignored and must not skip
+  // kClosed or invoke OnChannelError().
+  EXPECT_CALL(delegate, OnStateChange(DataChannel::State::kClosing))
+      .WillOnce([&](DataChannel::State) {
+        stream_ptr->NotifyError(
+            Error(Error::Code::kConnectionFailed, "reentrant error"));
+      });
+  EXPECT_CALL(delegate, OnStateChange(DataChannel::State::kClosed));
+  channel->Close();
+
+  // Standalone DataChannelStream instances without a SessionDelegate stay alive
+  // in kClosed, allowing us to exercise the post-close and duplicate OnError()
+  // guards directly without the session erasing the stream underneath.
+  {
+    StrictMock<MockChannelDelegate> closed_delegate;
+    FakeWebTransportStream raw_stream;
+    DataChannelStream dc_stream(&raw_stream, /*session_delegate=*/nullptr);
+    DataChannelImpl closed_channel(&dc_stream);
+    dc_stream.Start();
+    EXPECT_TRUE(dc_stream.SendOpenFrame());
+    EXPECT_CALL(closed_delegate, OnStateChange(DataChannel::State::kOpen));
+    closed_channel.SetDelegate(&closed_delegate);
+
+    EXPECT_CALL(closed_delegate, OnStateChange(DataChannel::State::kClosing));
+    EXPECT_CALL(closed_delegate, OnStateChange(DataChannel::State::kClosed));
+    closed_channel.Close();
+    raw_stream.NotifyError(
+        Error(Error::Code::kConnectionFailed, "after close"));
+    EXPECT_EQ(closed_channel.state(), DataChannel::State::kClosed);
+  }
+
+  {
+    StrictMock<MockChannelDelegate> err_delegate;
+    FakeWebTransportStream raw_stream;
+    DataChannelStream dc_stream(&raw_stream, /*session_delegate=*/nullptr);
+    DataChannelImpl err_channel(&dc_stream);
+    dc_stream.Start();
+    EXPECT_TRUE(dc_stream.SendOpenFrame());
+    EXPECT_CALL(err_delegate, OnStateChange(DataChannel::State::kOpen));
+    err_channel.SetDelegate(&err_delegate);
+
+    {
+      ::testing::InSequence seq;
+      EXPECT_CALL(err_delegate, OnChannelError(_));
+      EXPECT_CALL(err_delegate, OnStateChange(DataChannel::State::kClosed));
+    }
+    raw_stream.NotifyError(Error(Error::Code::kConnectionFailed, "first"));
+    raw_stream.NotifyError(Error(Error::Code::kConnectionFailed, "second"));
+  }
+}
+
+TEST_F(DataChannelTest,
+       OnErrorTransitionsOutOfOpenAndBlocksReentrantCloseOrSend) {
+  StrictMock<MockChannelDelegate> client_delegate;
+  StrictMock<MockChannelDelegate> server_delegate;
+  std::unique_ptr<DataChannel> server_channel;
+
+  auto client_stream = std::make_unique<FakeWebTransportStream>();
+  auto opened_server_stream = std::make_unique<FakeWebTransportStream>();
+  auto* opened_server_stream_ptr = opened_server_stream.get();
+  client_stream->SetPeer(opened_server_stream_ptr);
+  opened_server_stream->SetPeer(client_stream.get());
+
+  EXPECT_CALL(*client_session_raw_, CreateOutgoingStream()).WillOnce([&]() {
+    return ErrorOr<std::unique_ptr<WebTransportStream>>(
+        std::move(client_stream));
+  });
+  EXPECT_CALL(server_session_visitor_, OnNewInputChannel(_))
+      .WillOnce([&](std::unique_ptr<DataChannel> channel) {
+        server_channel = std::move(channel);
+      });
+
+  auto client_channel =
+      client_data_session_->CreateOutgoingDataChannel("media");
+  ASSERT_NE(client_channel, nullptr);
+  EXPECT_CALL(client_delegate, OnStateChange(DataChannel::State::kOpen));
+  client_channel->SetDelegate(&client_delegate);
+
+  server_data_session_->OnIncomingStream(opened_server_stream_ptr);
+  ASSERT_NE(server_channel, nullptr);
+  EXPECT_CALL(server_delegate, OnStateChange(DataChannel::State::kOpen));
+  server_channel->SetDelegate(&server_delegate);
+
+  {
+    ::testing::InSequence seq;
+    EXPECT_CALL(server_delegate, OnChannelError(_)).WillOnce([&](const Error&) {
+      EXPECT_EQ(server_channel->state(), DataChannel::State::kClosing);
+      const uint8_t payload[] = {1, 2, 3};
+      EXPECT_EQ(server_channel->Send(ByteView(payload, sizeof(payload))).code(),
+                Error::Code::kConnectionFailed);
+      server_channel->Close();
+      server_channel->Abort();
+      EXPECT_FALSE(opened_server_stream_ptr->closed());
+      EXPECT_FALSE(opened_server_stream_ptr->aborted());
+    });
+    EXPECT_CALL(server_delegate, OnStateChange(DataChannel::State::kClosed));
+  }
+  opened_server_stream_ptr->NotifyError(
+      Error(Error::Code::kConnectionFailed, "peer reset"));
+  EXPECT_EQ(server_channel->state(), DataChannel::State::kClosed);
+}
+
+TEST_F(DataChannelTest, OnErrorDestroyingChannelInCallbackCleansUpStream) {
+  StrictMock<MockChannelDelegate> server_delegate;
+  std::unique_ptr<DataChannel> server_channel;
+
+  auto client_stream = std::make_unique<FakeWebTransportStream>();
+  auto server_stream = std::make_unique<FakeWebTransportStream>();
+  auto* server_stream_ptr = server_stream.get();
+  client_stream->SetPeer(server_stream_ptr);
+  server_stream->SetPeer(client_stream.get());
+
+  EXPECT_CALL(*client_session_raw_, CreateOutgoingStream()).WillOnce([&]() {
+    return ErrorOr<std::unique_ptr<WebTransportStream>>(
+        std::move(client_stream));
+  });
+  EXPECT_CALL(server_session_visitor_, OnNewInputChannel(_))
+      .WillOnce([&](std::unique_ptr<DataChannel> channel) {
+        server_channel = std::move(channel);
+      });
+
+  NiceMock<MockChannelDelegate> client_delegate;
+  auto client_channel =
+      client_data_session_->CreateOutgoingDataChannel("media");
+  ASSERT_NE(client_channel, nullptr);
+  client_channel->SetDelegate(&client_delegate);
+
+  server_data_session_->OnIncomingStream(server_stream_ptr);
+  ASSERT_NE(server_channel, nullptr);
+  EXPECT_CALL(server_delegate, OnStateChange(DataChannel::State::kOpen));
+  server_channel->SetDelegate(&server_delegate);
+
+  EXPECT_CALL(server_delegate, OnChannelError(_)).WillOnce([&](const Error&) {
+    server_channel.reset();
+  });
+  server_stream_ptr->NotifyError(
+      Error(Error::Code::kConnectionFailed, "peer reset"));
+  EXPECT_FALSE(server_stream_ptr->closed());
+  EXPECT_FALSE(server_stream_ptr->has_delegate());
 }
 
 }  // namespace
