@@ -61,7 +61,7 @@ vars = {
   # Three lines of non-changing comments so that
   # the commit queue can handle CLs rolling clang-format
   # and whatever else without interference from each other.
-  'clang_format_revision': '65b9a76faeba5f10c1f331ad729b3bae89defbbb',
+  'clang_format_revision': 'd1b4bad9388fe37f0cddca3eb7f69c0ec7529640',
   # Three lines of non-changing comments so that
   # the commit queue can handle CLs rolling libprotobuf-mutator
   # and whatever else without interference from each other.
