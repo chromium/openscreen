@@ -59,7 +59,7 @@ following APIs is thus out of scope:
   folders.
 
 * **Control-channel polling**: Proactive heartbeat polling over the control
-  channel is out of scope, and initiating [`PING`](#deprecated-messages)
+  channel is *not* required. Initiating [`PING`](#deprecated-messages)
   requests is deprecated. Session liveness uses media-packet timeouts, and
   endpoints only send passive `PONG` replies on the heartbeat namespace for
   interoperability (see [Keep Alive](#keep-alive)).
@@ -111,8 +111,8 @@ directly by the receiver.
 
 * **Keep Alive**: Both sender and receiver use `RTP` and `RTCP` packet
   activity to detect unresponsive peers during a streaming session. Endpoints
-  do not initiate `PING` requests, but must reply with `PONG` when a remote
-  peer sends `PING` on `urn:x-cast:com.google.cast.tp.heartbeat`.
+  *must* *not* initiate `PING` requests, but *must* reply with `PONG` when a
+  remote peer sends `PING` on `urn:x-cast:com.google.cast.tp.heartbeat`.
 
 * **Application Protocol & Other Control Messages:** the minimum set of control
   messages required for streaming is `LAUNCH`, `STOP`, and `RECEIVER_STATUS`.
@@ -668,7 +668,9 @@ timeouts with passive control-channel heartbeat replies:
 
 1. **Media-packet inactivity timeout**: Both endpoints monitor incoming UDP
    packets to verify that the remote peer remains reachable, with a default
-   inactivity timeout of **15 seconds** (configurable by embedders):
+   inactivity timeout of **15 seconds** (configurable by embedders; if two
+   endpoints configure different values, the shorter timeout determines when
+   the session ends):
    * **Receiver**: Monitors incoming `RTP` and `RTCP` packets. Starts the
      inactivity timer when sending `ANSWER`, and begins returning periodic
      500-millisecond `RTCP` reports once the sender's first valid `RTCP`
