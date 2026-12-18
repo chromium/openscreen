@@ -170,6 +170,22 @@ the path is typically
 > **fully qualified path**!
 >
 
+### Connecting to a receiver on a loopback address
+
+Starting with Chrome 161, Chrome doesn't connect to Cast devices on loopback
+addresses, such as `127.0.0.1` or `::1`, by default. If you bind
+`cast_receiver` to a loopback interface like `lo`, also pass
+`--cast-allow-loopback-devices` when you start Chrome:
+
+```sh
+/path/to/chrome/chrome \
+  --cast-developer-certificate-path=/fully/qualified/path/to/cert/generated_root_cast_receiver.crt \
+  --cast-allow-loopback-devices
+```
+
+You don't need this switch if `cast_receiver` is bound to a local network
+interface, such as `eth0` in the earlier example.
+
 ## End-to-End Tests: `e2e_tests`
 
 To see an example of the standalone sender and receiver running together, or to
