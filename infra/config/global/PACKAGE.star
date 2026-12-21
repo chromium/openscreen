@@ -28,7 +28,7 @@ pkg.depend(
         repo = "infra/chromium",
         ref = "refs/heads/main",
         path = "starlark-libs/chromium-luci",
-        revision = "1ac486c7d3604e72ef386ec198865877529c342b",
+        revision = "7b4a1e8816d39dbca760bb0a5abafd82575a2945",
     ),
 )
 
@@ -39,6 +39,6 @@ pkg.depend(
         repo = "chromium/src",
         ref = "refs/heads/main",
         path = "infra/config/targets",
-        revision = "4d43e1408e90a96b7f351aea0120928d395dc36e",
+        revision = "a7de97ade8c38038925753de9aff384437e812ef",
     ),
 )

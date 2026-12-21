@@ -6,6 +6,13 @@
     ],
     "gtest_tests": [
       {
+        "module_name": "//components/cast_streaming:cast_streaming_unittests/",
+        "module_scheme": "gtest",
+        "name": "cast_streaming_unittests",
+        "test": "cast_streaming_unittests",
+        "test_id_prefix": "ninja://components/cast_streaming:cast_streaming_unittests/"
+      },
+      {
         "module_name": "//media/cast:cast_unittests/",
         "module_scheme": "gtest",
         "name": "cast_unittests",
@@ -13,6 +20,9 @@
         "test_id_prefix": "ninja://media/cast:cast_unittests/"
       },
       {
+        "args": [
+          "--test-launcher-filter-file=../../testing/buildbot/filters/openscreen.components_unittests.filter"
+        ],
         "module_name": "//components:components_unittests/",
         "module_scheme": "gtest",
         "name": "components_unittests",
@@ -20,11 +30,18 @@
         "test_id_prefix": "ninja://components:components_unittests/"
       },
       {
-        "module_name": "//media:media_unittests/",
+        "module_name": "//media/remoting:media_remoting_unittests/",
         "module_scheme": "gtest",
-        "name": "media_unittests",
-        "test": "media_unittests",
-        "test_id_prefix": "ninja://media:media_unittests/"
+        "name": "media_remoting_unittests",
+        "test": "media_remoting_unittests",
+        "test_id_prefix": "ninja://media/remoting:media_remoting_unittests/"
+      },
+      {
+        "module_name": "//components/mirroring:mirroring_unittests/",
+        "module_scheme": "gtest",
+        "name": "mirroring_unittests",
+        "test": "mirroring_unittests",
+        "test_id_prefix": "ninja://components/mirroring:mirroring_unittests/"
       }
     ]
   }
