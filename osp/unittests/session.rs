@@ -4,18 +4,27 @@
 
 //! Tests for the sans-I/O controller and receiver engines.
 
-use crate::streaming_messages::hdr_remoting_offer;
+use crate::streaming_messages::{hdr10_color, hdr_capabilities, hdr_remoting_offer};
 use osp::messages::{
     decode_framed_message, encode_framed_message, AuthSpake2PskStatus, AuthStatusResult,
-    ConnectionMessage, OspMessage, OspResult, ReceiverStatsVideo, RemotePlaybackControls,
-    RemotePlaybackState, StreamingBufferStatus, StreamingSessionStartResponseParams,
-    UrlAvailability,
+    BitstreamFormat, ChangedTextTrack, ConnectionMessage, MediaErrorCode, MediaStreamOffer,
+    MediaTimelineRange, OspMessage, OspResult, ReceiverStatsVideo, RemotePlaybackControls,
+    RemotePlaybackState, StreamingBufferStatus, StreamingSessionStartResponseParams, TextTrackCue,
+    TextTrackMode, UrlAvailability, VideoEncodingOffer, VideoFrame, VideoResolution,
 };
 use osp::session::{
     ControllerAuthenticator, ControllerEvent, MediaStreamKind, OspControllerEngine,
-    OspReceiverConfig, OspReceiverEngine, ProtoError, ReceiverAuthenticator, ReceiverEvent,
-    SessionKey, SessionMode, StreamTarget,
+    OspReceiverConfig, OspReceiverEngine, ProtoError, QueuedDataFrame, ReceiverAuthenticator,
+    ReceiverEvent, SessionKey, SessionMode, StreamTarget,
 };
+
+fn hdr_receiver_config() -> OspReceiverConfig {
+    OspReceiverConfig {
+        capabilities: Some(hdr_capabilities()),
+        max_stream_buffer_bytes: 64 * 1024 * 1024,
+        ..Default::default()
+    }
+}
 use rust_gtest_interop::prelude::*;
 
 struct FakeControllerAuth {
@@ -355,4 +364,291 @@ fn test_controller_remoting_offer_queue_and_epochs() {
         decoded_term,
         OspMessage::RemotePlaybackTerminationRequest { remote_playback_id: 2, .. }
     ));
+}
+
+#[gtest(OspTest, SansIoRemotingEndToEnd)]
+fn test_sans_io_remoting_end_to_end() {
+    let mut ctrl = OspControllerEngine::new();
+    let mut rx = OspReceiverEngine::new(OspReceiverConfig::default());
+    pump_handshake(&mut ctrl, &mut rx);
+
+    let rem_start = ctrl
+        .start_remoting_session("avc1.42C01F", 1920, 1080, 90_000, &[0, 0, 0, 1, 0x67])
+        .unwrap();
+    expect_eq!(ctrl.active_remote_playback_id(), Some(1));
+    let rx_start = rx.on_stream_data(2, &rem_start.bytes, false).unwrap();
+    expect_eq!(rx_start.events.len(), 1);
+
+    let f0 = ctrl.queue_video_frame(0, Some(3_000), true, vec![0x65, 1]).unwrap();
+    expect_eq!(
+        f0.outbound_messages[0].target,
+        StreamTarget::OrderedMediaStream {
+            epoch_id: 1,
+            kind: MediaStreamKind::Video,
+            encoding_id: 200,
+        }
+    );
+    let rx_f0 = rx.on_stream_data(6, &f0.outbound_messages[0].bytes, false).unwrap();
+    expect_eq!(rx_f0.events.len(), 1);
+
+    let mod_msg = ctrl
+        .modify_remote_playback(RemotePlaybackControls {
+            paused: Some(true),
+            seek: Some(30.0),
+            changed_text_tracks: vec![ChangedTextTrack {
+                id: "en".to_owned(),
+                mode: TextTrackMode::Showing,
+                added_cues: vec![TextTrackCue {
+                    id: "c1".to_owned(),
+                    range: MediaTimelineRange { start: 30.0, end: 35.0 },
+                    text: "Hello Open Screen!".to_owned(),
+                }],
+                removed_cue_ids: Vec::new(),
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    expect_eq!(ctrl.active_remote_playback_id(), Some(2));
+    let rx_mod = rx.on_stream_data(2, &mod_msg.bytes, false).unwrap();
+    if let ReceiverEvent::ControlsUpdated(upd) = &rx_mod.events[0] {
+        expect_eq!(upd.epoch_id, 2);
+        expect_eq!(upd.paused, Some(true));
+        expect_eq!(upd.seek_seconds, Some(30.0));
+        expect_eq!(upd.added_cues.len(), 1);
+    } else {
+        panic!("expected ControlsUpdated");
+    }
+
+    let telem = rx.build_periodic_telemetry(50_000, 30, 1, 30.0).unwrap();
+    let mut saw_too_much = false;
+    for msg in telem {
+        for ev in ctrl.on_stream_data(3, &msg.bytes, false).unwrap().events {
+            if matches!(
+                ev,
+                ControllerEvent::ReceiverStats {
+                    buffer_status: StreamingBufferStatus::TooMuchData,
+                    ..
+                }
+            ) {
+                saw_too_much = true;
+            }
+        }
+    }
+    expect_true!(saw_too_much);
+}
+
+#[gtest(OspTest, SansIoMultiTrackHdrRemotingWithStillImages)]
+fn test_sans_io_multi_track_hdr_remoting() {
+    let mut ctrl = OspControllerEngine::new();
+    let mut rx = OspReceiverEngine::new(hdr_receiver_config());
+
+    let caps_req = ctrl.request_capabilities().unwrap();
+    let mut saw_display = false;
+    for msg in rx.on_stream_data(2, &caps_req.bytes, false).unwrap().outbound_messages {
+        for ev in ctrl.on_stream_data(3, &msg.bytes, false).unwrap().events {
+            if let ControllerEvent::CapabilitiesReceived(caps) = ev {
+                saw_display = caps.display.is_some_and(|d| d.hdr_formats.len() == 1);
+            }
+        }
+    }
+    expect_true!(saw_display);
+
+    let start = ctrl
+        .start_remoting_with_offer(
+            hdr_remoting_offer(),
+            RemotePlaybackControls { force_sdr: Some(false), ..Default::default() },
+        )
+        .unwrap();
+    let rx_start = rx.on_stream_data(2, &start.bytes, false).unwrap();
+    match &rx_start.events[..] {
+        [ReceiverEvent::SessionStarted {
+            mode: SessionMode::Remoting,
+            remote_playback_id: Some(1),
+            video_config: Some(video),
+            audio_config: Some(audio),
+            data_config: Some(data),
+            initial_controls: Some(controls),
+            ..
+        }] => {
+            expect_eq!(video.encoding_id, 20);
+            expect_eq!(video.width, 3840);
+            expect_eq!(video.codec_config.len(), 2);
+            expect_eq!(video.bitstream_format, Some(BitstreamFormat::AnnexB));
+            expect_eq!(video.color, Some(hdr10_color()));
+            expect_eq!(audio.channel_count, Some(2));
+            expect_eq!(data.data_type_name, "image/jpeg-r");
+            expect_eq!(controls.force_sdr, Some(false));
+            expect_eq!(controls.epoch_id, 1);
+        }
+        other => panic!("unexpected start events: {other:?}"),
+    }
+    let mut started = false;
+    for msg in rx_start.outbound_messages {
+        for ev in ctrl.on_stream_data(3, &msg.bytes, false).unwrap().events {
+            started |= matches!(
+                ev,
+                ControllerEvent::SessionStarted {
+                    mode: SessionMode::Remoting,
+                    remote_playback_id: Some(1),
+                    ..
+                }
+            );
+        }
+    }
+    expect_true!(started);
+
+    let image = vec![0xff; 5 * 1024 * 1024];
+    let QueuedDataFrame { sequence_number: seq, message: data_msg } =
+        ctrl.queue_data_frame(None, image.clone(), Some(90), true).unwrap();
+    expect_eq!(seq, 0);
+    let mut data_events = Vec::new();
+    let chunks: Vec<&[u8]> = data_msg.bytes.chunks(64 * 1024).collect();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let fin = idx + 1 == chunks.len();
+        data_events.extend(rx.on_stream_data(10, chunk, fin).unwrap().events);
+    }
+    match &data_events[..] {
+        [ReceiverEvent::DataFrameReady {
+            encoding_id: 30,
+            sequence_number: Some(0),
+            rotation: Some(90),
+            payload,
+            ..
+        }, ReceiverEvent::StreamEnded { stream_id: 10 }] => {
+            expect_eq!(payload.len(), image.len());
+        }
+        other => panic!("unexpected data events: {} events", other.len()),
+    }
+
+    let audio_msg = ctrl.queue_audio_frame(0, Some(1_024), vec![0x21]).unwrap();
+    expect_eq!(
+        rx.on_stream_data(12, &audio_msg.bytes, false).unwrap().events,
+        vec![ReceiverEvent::AudioFrameReady { pts_us: 0, payload: vec![0x21] }]
+    );
+
+    let hdr10_plus = vec![0xb5, 0x00, 0x3c, 0x00, 0x01, 0x04];
+    let vf = ctrl
+        .queue_video_frame_with_hdr_metadata(
+            0,
+            Some(1_500),
+            true,
+            vec![0, 0, 0, 1, 0x26],
+            Some(hdr10_plus.clone()),
+        )
+        .unwrap();
+    match &rx.on_stream_data(11, &vf.outbound_messages[0].bytes, false).unwrap().events[..] {
+        [ReceiverEvent::VideoFrameReady { hdr_dynamic_metadata, .. }] => {
+            expect_eq!(hdr_dynamic_metadata.as_ref(), Some(&hdr10_plus));
+        }
+        other => panic!("unexpected video events: {other:?}"),
+    }
+
+    let err_msg = rx.report_media_error(MediaErrorCode::DecodeError, "no HDR decoder").unwrap();
+    let mut saw_error = false;
+    for ev in ctrl.on_stream_data(3, &err_msg.bytes, false).unwrap().events {
+        if let ControllerEvent::RemoteStateUpdated(st) = ev {
+            saw_error = st.error.is_some_and(|e| e.code == MediaErrorCode::DecodeError);
+        }
+    }
+    expect_true!(saw_error);
+}
+
+#[gtest(OspTest, EpochBumpingAndStaleMessageSuppression)]
+fn test_epoch_bumping_and_stale_messages() {
+    let mut ctrl = OspControllerEngine::new();
+    let mut rx = OspReceiverEngine::new(OspReceiverConfig::default());
+
+    let start1 = ctrl.start_remoting_session("avc1.42C01F", 1280, 720, 90_000, &[]).unwrap();
+    expect_eq!(rx.on_stream_data(2, &start1.bytes, false).unwrap().events.len(), 1);
+
+    let pause1 = ctrl
+        .modify_remote_playback(RemotePlaybackControls { paused: Some(true), ..Default::default() })
+        .unwrap();
+    expect_eq!(ctrl.active_remote_playback_id(), Some(1));
+    expect_eq!(rx.on_stream_data(2, &pause1.bytes, false).unwrap().events.len(), 1);
+
+    let seek2 = ctrl
+        .modify_remote_playback(RemotePlaybackControls { seek: Some(15.0), ..Default::default() })
+        .unwrap();
+    expect_eq!(ctrl.active_remote_playback_id(), Some(2));
+    expect_eq!(rx.on_stream_data(2, &seek2.bytes, false).unwrap().events.len(), 1);
+
+    let stale_mod = encode_framed_message(&OspMessage::RemotePlaybackModifyRequest {
+        request_id: 90,
+        remote_playback_id: 1,
+        controls: RemotePlaybackControls { paused: Some(false), ..Default::default() },
+    })
+    .unwrap();
+    let stale_out = rx.on_stream_data(2, &stale_mod, false).unwrap();
+    expect_true!(stale_out.events.is_empty());
+    expect_eq!(stale_out.outbound_messages.len(), 1);
+
+    let start3 = ctrl
+        .start_remoting_with_offer(
+            MediaStreamOffer {
+                media_stream_id: 1,
+                video: vec![VideoEncodingOffer {
+                    encoding_id: 201,
+                    codec_name: "avc1.42C01F".to_owned(),
+                    time_scale: 90_000,
+                    resolution: Some(VideoResolution { width: 1920, height: 1080 }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            RemotePlaybackControls::default(),
+        )
+        .unwrap();
+    expect_eq!(ctrl.active_remote_playback_id(), Some(3));
+    expect_eq!(rx.on_stream_data(2, &start3.bytes, false).unwrap().events.len(), 1);
+
+    let stale_term = encode_framed_message(&OspMessage::RemotePlaybackTerminationRequest {
+        request_id: 91,
+        remote_playback_id: 1,
+        reason: 11,
+    })
+    .unwrap();
+    expect_true!(rx.on_stream_data(2, &stale_term, false).unwrap().events.is_empty());
+
+    let stale_frame = encode_framed_message(&OspMessage::VideoFrame(VideoFrame {
+        encoding_id: 200,
+        sequence_number: 0,
+        depends_on: Vec::new(),
+        start_time: 0,
+        duration: None,
+        payload: vec![0x65],
+        video_rotation: None,
+        hdr_dynamic_metadata: None,
+    }))
+    .unwrap();
+    expect_true!(rx.on_stream_data(6, &stale_frame, false).unwrap().events.is_empty());
+}
+
+#[gtest(OspTest, ReceiverRejectsUnsupportedCodecs)]
+fn test_receiver_rejects_unsupported_codecs() {
+    let mut ctrl = OspControllerEngine::new();
+    let mut rx = OspReceiverEngine::new(hdr_receiver_config());
+
+    let offer = MediaStreamOffer {
+        media_stream_id: 1,
+        video: vec![VideoEncodingOffer {
+            encoding_id: 1,
+            codec_name: "vp09.02.10.10".to_owned(),
+            time_scale: 90_000,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let start = ctrl.start_remoting_with_offer(offer, RemotePlaybackControls::default()).unwrap();
+    let rx_out = rx.on_stream_data(2, &start.bytes, false).unwrap();
+    expect_true!(rx_out.events.is_empty());
+    for msg in rx_out.outbound_messages {
+        match decode_framed_message(&msg.bytes).unwrap().0 {
+            OspMessage::RemotePlaybackStartResponse { remoting: Some(params), .. } => {
+                expect_eq!(params.result, OspResult::PermanentError);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        expect_true!(ctrl.on_stream_data(3, &msg.bytes, false).unwrap().events.is_empty());
+    }
 }

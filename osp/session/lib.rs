@@ -19,7 +19,9 @@ pub use negotiation::{
     build_capabilities, negotiate_offers, same_codec_family, NegotiatedStreams,
     NegotiatedVideoConfig, OspReceiverConfig,
 };
-pub use receiver::{OspReceiverEngine, ReceiverEvent, ReceiverOutput};
+pub use receiver::{
+    ActiveCaptionCue, OspReceiverEngine, PlaybackControlUpdate, ReceiverEvent, ReceiverOutput,
+};
 pub use types::{
     MediaStreamKind, OutboundMessage, ProtoError, QueuedDataFrame, SessionMode, StreamTarget,
 };
