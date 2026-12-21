@@ -83,6 +83,19 @@ enum class CRLPolicy {
     CRLPolicy crl_policy,
     TrustStore* trust_store);
 
+// Non-fatal diagnostic flags collected during certificate verification so
+// embedders can record telemetry without coupling Open Screen to a metrics
+// backend.
+struct CertVerificationDiagnostics {
+  // Set if an expired long-term (>5-year) device certificate succeeded using
+  // the 15-year expiry grace period (b/416790717).
+  bool used_expiry_grace_period = false;
+
+  // Set if verification succeeded via the fallback CRL because no valid device
+  // CRL was provided.
+  bool used_fallback_crl = false;
+};
+
 // Overload supporting a fallback CRL under
 // `CRLPolicy::kCrlRequiredWithFallback`. When non-null, `*used_fallback_crl` is
 // initialized to false and set to true if verification succeeds solely via
@@ -97,6 +110,18 @@ enum class CRLPolicy {
     CRLPolicy crl_policy,
     TrustStore* trust_store,
     bool* used_fallback_crl = nullptr);
+
+// Overload that also populates structured non-fatal verification diagnostics.
+[[nodiscard]] Error VerifyDeviceCert(
+    const std::vector<std::string>& der_certs,
+    const DateTime& time,
+    std::unique_ptr<ParsedCertificate>* target_cert,
+    CastDeviceCertPolicy* policy,
+    const CastCRL* crl,
+    const CastCRL* fallback_crl,
+    CRLPolicy crl_policy,
+    TrustStore* trust_store,
+    CertVerificationDiagnostics* diagnostics);
 
 }  // namespace openscreen::cast
 

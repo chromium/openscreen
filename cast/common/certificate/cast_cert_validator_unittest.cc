@@ -4,8 +4,14 @@
 
 #include "cast/common/certificate/cast_cert_validator.h"
 
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
 #include <stdio.h>
 #include <string.h>
+
+#include <chrono>
 
 #include "cast/common/certificate/cast_crl.h"
 #include "cast/common/certificate/date_time.h"
@@ -14,11 +20,12 @@
 #include "cast/common/public/parsed_certificate.h"
 #include "cast/common/public/trust_store.h"
 #include "gtest/gtest.h"
-#include "openssl/pem.h"
 #include "platform/test/paths.h"
+#include "util/crypto/certificate_utils.h"
 #include "util/crypto/pem_helpers.h"
 #include "util/crypto/sha2.h"
 #include "util/no_destructor.h"
+#include "util/osp_logging.h"
 
 namespace openscreen::cast {
 namespace {
@@ -753,6 +760,121 @@ TEST(VerifyCastDeviceCertTest, FallbackCrlPolicyAndShadowingPrevention) {
                              trust_store.get(), &used_fallback)
                 .code());
   EXPECT_FALSE(used_fallback);
+}
+
+TEST(VerifyCastDeviceCertTest, DeviceCertRequiresNonEmptyCommonName) {
+  DateTime valid_time = CreateDate(2025, 6, 1);
+  const std::chrono::seconds now_secs = DateTimeToSeconds(valid_time);
+
+  bssl::UniquePtr<EVP_PKEY> root_key = GenerateRsaKeyPair(2048);
+  ASSERT_TRUE(root_key);
+  ErrorOr<bssl::UniquePtr<X509>> root_cert = CreateSelfSignedX509Certificate(
+      "Test Device Root CA", std::chrono::hours(24 * 365), *root_key,
+      now_secs - std::chrono::hours(24), /*make_ca=*/true);
+  ASSERT_TRUE(root_cert);
+
+  auto make_leaf_der = [&](bool include_cn) -> std::string {
+    bssl::UniquePtr<EVP_PKEY> leaf_key = GenerateRsaKeyPair(2048);
+    OSP_CHECK(leaf_key);
+    bssl::UniquePtr<X509> leaf(X509_new());
+    OSP_CHECK(leaf);
+    OSP_CHECK_EQ(X509_set_version(leaf.get(), 2), 1);
+    static int serial = 100;
+    OSP_CHECK_EQ(ASN1_INTEGER_set(X509_get_serialNumber(leaf.get()), serial++),
+                 1);
+    bssl::UniquePtr<ASN1_TIME> not_before(
+        ASN1_TIME_set(nullptr, (now_secs - std::chrono::hours(24)).count()));
+    bssl::UniquePtr<ASN1_TIME> not_after(ASN1_TIME_set(
+        nullptr, (now_secs + std::chrono::hours(24 * 30)).count()));
+    OSP_CHECK_EQ(X509_set_notBefore(leaf.get(), not_before.get()), 1);
+    OSP_CHECK_EQ(X509_set_notAfter(leaf.get(), not_after.get()), 1);
+    if (include_cn) {
+      OSP_CHECK_EQ(
+          X509_NAME_add_entry_by_txt(
+              X509_get_subject_name(leaf.get()), "CN", MBSTRING_ASC,
+              reinterpret_cast<const unsigned char*>("Cast Device"), -1, -1, 0),
+          1);
+    } else {
+      OSP_CHECK_EQ(
+          X509_NAME_add_entry_by_txt(
+              X509_get_subject_name(leaf.get()), "O", MBSTRING_ASC,
+              reinterpret_cast<const unsigned char*>("No CN Org"), -1, -1, 0),
+          1);
+    }
+    bssl::UniquePtr<ASN1_BIT_STRING> ku(ASN1_BIT_STRING_new());
+    OSP_CHECK_EQ(ASN1_BIT_STRING_set_bit(ku.get(), 0, 1), 1);
+    OSP_CHECK_EQ(X509_add1_ext_i2d(leaf.get(), NID_key_usage, ku.get(), 0, 0),
+                 1);
+    OSP_CHECK_EQ(X509_set_issuer_name(leaf.get(), X509_get_subject_name(
+                                                      root_cert.value().get())),
+                 1);
+    OSP_CHECK_EQ(X509_set_pubkey(leaf.get(), leaf_key.get()), 1);
+    OSP_CHECK_GT(X509_sign(leaf.get(), root_key.get(), EVP_sha256()), 0);
+
+    ErrorOr<std::vector<uint8_t>> der = ExportX509CertificateToDer(*leaf);
+    OSP_CHECK(der);
+    return std::string(der.value().begin(), der.value().end());
+  };
+
+  ErrorOr<std::vector<uint8_t>> root_der =
+      ExportX509CertificateToDer(*root_cert.value());
+  ASSERT_TRUE(root_der);
+  std::unique_ptr<TrustStore> trust_store =
+      TrustStore::CreateInstanceForTest(root_der.value());
+
+  std::unique_ptr<ParsedCertificate> target_cert;
+  CastDeviceCertPolicy policy;
+
+  // Control: valid leaf with a Common Name succeeds.
+  EXPECT_EQ(Error::Code::kNone,
+            VerifyDeviceCert({make_leaf_der(/*include_cn=*/true)}, valid_time,
+                             &target_cert, &policy, nullptr,
+                             CRLPolicy::kCrlOptional, trust_store.get())
+                .code());
+
+  // Leaf missing a Common Name fails with kErrCertsRestrictions.
+  EXPECT_EQ(Error::Code::kErrCertsRestrictions,
+            VerifyDeviceCert({make_leaf_der(/*include_cn=*/false)}, valid_time,
+                             &target_cert, &policy, nullptr,
+                             CRLPolicy::kCrlOptional, trust_store.get())
+                .code());
+}
+
+TEST(VerifyCastDeviceCertTest, DiagnosticsReportsGracePeriodAndFallbackCrl) {
+  std::vector<std::string> certs = ReadCertificatesFromPemFile(
+      GetSpecificTestDataPath() + "certificates/chromecast_gen2.pem");
+  ASSERT_FALSE(certs.empty());
+  std::unique_ptr<TrustStore> trust_store = CastTrustStore::Create();
+
+  std::unique_ptr<ParsedCertificate> target_cert;
+  CastDeviceCertPolicy policy;
+  CertVerificationDiagnostics diagnostics;
+
+  // Within normal validity period -> no grace period used.
+  EXPECT_EQ(Error::Code::kNone,
+            VerifyDeviceCert(certs, AprilFirst2016(), &target_cert, &policy,
+                             nullptr, nullptr, CRLPolicy::kCrlOptional,
+                             trust_store.get(), &diagnostics)
+                .code());
+  EXPECT_FALSE(diagnostics.used_expiry_grace_period);
+  EXPECT_FALSE(diagnostics.used_fallback_crl);
+
+  // Within 15-year expiry grace period with fallback CRL -> both flags set.
+  DateTime crl_start = CreateDate(2037, 1, 1);
+  DateTime crl_end = CreateDate(2037, 12, 31);
+  proto::TbsCrl clean_tbs;
+  clean_tbs.set_not_before_seconds(DateTimeToSeconds(crl_start).count());
+  clean_tbs.set_not_after_seconds(DateTimeToSeconds(crl_end).count());
+  CastCRL clean_crl(clean_tbs, crl_end);
+
+  EXPECT_EQ(
+      Error::Code::kNone,
+      VerifyDeviceCert(certs, MarchFirst2037(), &target_cert, &policy, nullptr,
+                       &clean_crl, CRLPolicy::kCrlRequiredWithFallback,
+                       trust_store.get(), &diagnostics)
+          .code());
+  EXPECT_TRUE(diagnostics.used_expiry_grace_period);
+  EXPECT_TRUE(diagnostics.used_fallback_crl);
 }
 
 }  // namespace

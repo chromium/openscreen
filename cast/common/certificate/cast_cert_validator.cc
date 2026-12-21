@@ -175,7 +175,7 @@ Error VerifyDeviceCert(const std::vector<std::string>& der_certs,
                        TrustStore* trust_store) {
   return VerifyDeviceCert(der_certs, time, target_cert, policy, crl,
                           /*fallback_crl=*/nullptr, crl_policy, trust_store,
-                          /*used_fallback_crl=*/nullptr);
+                          static_cast<CertVerificationDiagnostics*>(nullptr));
 }
 
 Error VerifyDeviceCert(const std::vector<std::string>& der_certs,
@@ -187,8 +187,27 @@ Error VerifyDeviceCert(const std::vector<std::string>& der_certs,
                        CRLPolicy crl_policy,
                        TrustStore* trust_store,
                        bool* used_fallback_crl) {
+  CertVerificationDiagnostics diagnostics;
+  Error result =
+      VerifyDeviceCert(der_certs, time, target_cert, policy, crl, fallback_crl,
+                       crl_policy, trust_store, &diagnostics);
   if (used_fallback_crl) {
-    *used_fallback_crl = false;
+    *used_fallback_crl = diagnostics.used_fallback_crl;
+  }
+  return result;
+}
+
+Error VerifyDeviceCert(const std::vector<std::string>& der_certs,
+                       const DateTime& time,
+                       std::unique_ptr<ParsedCertificate>* target_cert,
+                       CastDeviceCertPolicy* policy,
+                       const CastCRL* crl,
+                       const CastCRL* fallback_crl,
+                       CRLPolicy crl_policy,
+                       TrustStore* trust_store,
+                       CertVerificationDiagnostics* diagnostics) {
+  if (diagnostics) {
+    *diagnostics = {};
   }
 
   // Fail early if CRL is required but not provided.
@@ -211,12 +230,19 @@ Error VerifyDeviceCert(const std::vector<std::string>& der_certs,
             GetLongTermGracePeriodDate(der_certs, time)) {
       maybe_result_path =
           trust_store->FindCertificatePath(der_certs, *grace_time);
+      if (maybe_result_path && diagnostics) {
+        diagnostics->used_expiry_grace_period = true;
+      }
     }
   }
   if (!maybe_result_path) {
     return maybe_result_path.error();
   }
   TrustStore::CertificatePathResult& result_path = maybe_result_path.value();
+  if (result_path.empty() || result_path[0]->GetCommonName().empty()) {
+    return Error::Code::kErrCertsRestrictions;
+  }
+
   std::vector<const ParsedCertificate*> raw_path;
   raw_path.reserve(result_path.size());
   for (auto& cert : result_path) {
@@ -232,8 +258,8 @@ Error VerifyDeviceCert(const std::vector<std::string>& der_certs,
       return Error::Code::kFallbackCrlInvalid;
     }
 
-    if (!crl && used_fallback_crl) {
-      *used_fallback_crl = true;
+    if (!crl && diagnostics) {
+      diagnostics->used_fallback_crl = true;
     }
   }
 

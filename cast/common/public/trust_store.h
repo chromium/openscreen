@@ -56,6 +56,20 @@ class TrustStore {
   virtual ErrorOr<CertificatePathResult> FindCertificatePath(
       const std::vector<std::string>& der_certs,
       const DateTime& time) = 0;
+
+  // Checks whether `der_certs` forms a valid chain for a CRL signer
+  // certificate, allowing any extended key usage (ANY_EKU) and bypassing
+  // device-leaf key usage restrictions (such as requiring digitalSignature).
+  // Defaults to FindCertificatePath() so external TrustStore implementations
+  // remain source-compatible until updated.
+  // TODO(crbug.com/455642501): Make this pure virtual (= 0) once Chromium's
+  // NetTrustStore implements it, so TrustStore subclasses cannot silently apply
+  // device-leaf restrictions to CRL signers.
+  virtual ErrorOr<CertificatePathResult> FindCrlSignerPath(
+      const std::vector<std::string>& der_certs,
+      const DateTime& time) {
+    return FindCertificatePath(der_certs, time);
+  }
 };
 
 class CastTrustStore {

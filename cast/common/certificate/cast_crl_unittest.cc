@@ -20,6 +20,16 @@
 #include "util/osp_logging.h"
 #include "util/read_file.h"
 
+#if !defined(BUILD_WITH_CHROMIUM)
+#include <openssl/evp.h>
+#include <openssl/x509.h>
+
+#include <utility>
+
+#include "util/crypto/certificate_utils.h"
+#include "util/crypto/digest_sign.h"
+#endif  // !defined(BUILD_WITH_CHROMIUM)
+
 namespace openscreen::cast {
 
 namespace {
@@ -398,6 +408,89 @@ TEST(CastCertificateTest, ParseAndVerifyFallbackCrlEnforcesRevocation) {
   ASSERT_NE(fallback_crl, nullptr);
   EXPECT_FALSE(fallback_crl->CheckRevocation(raw_path, within_20_weeks));
 }
+
+#if !defined(BUILD_WITH_CHROMIUM)
+// TODO(crbug.com/455642501): Enable in Chromium builds once
+// cast_certificate::NetTrustStore overrides FindCrlSignerPath().
+TEST(CastCertificateTest, CrlSignerBypassesDeviceKeyUsageRestrictions) {
+  DateTime valid_time = {};
+  valid_time.year = 2025;
+  valid_time.month = 6;
+  valid_time.day = 1;
+  const std::chrono::seconds now_secs = DateTimeToSeconds(valid_time);
+
+  bssl::UniquePtr<EVP_PKEY> root_key = GenerateRsaKeyPair(2048);
+  ASSERT_TRUE(root_key);
+  ErrorOr<bssl::UniquePtr<X509>> root_cert = CreateSelfSignedX509Certificate(
+      "Test CRL Root CA", std::chrono::hours(24 * 365), *root_key,
+      now_secs - std::chrono::hours(24), /*make_ca=*/true);
+  ASSERT_TRUE(root_cert);
+
+  // Build a CRL signer certificate signed by root_cert with no KeyUsage
+  // extension (invalid as a device cert, valid as a Cast CRL signer).
+  bssl::UniquePtr<EVP_PKEY> signer_key = GenerateRsaKeyPair(2048);
+  ASSERT_TRUE(signer_key);
+  bssl::UniquePtr<X509> signer_cert(X509_new());
+  ASSERT_TRUE(signer_cert);
+  ASSERT_EQ(X509_set_version(signer_cert.get(), 2), 1);
+  ASSERT_EQ(ASN1_INTEGER_set(X509_get_serialNumber(signer_cert.get()), 42), 1);
+  bssl::UniquePtr<ASN1_TIME> not_before(
+      ASN1_TIME_set(nullptr, (now_secs - std::chrono::hours(24)).count()));
+  bssl::UniquePtr<ASN1_TIME> not_after(
+      ASN1_TIME_set(nullptr, (now_secs + std::chrono::hours(24 * 30)).count()));
+  ASSERT_EQ(X509_set_notBefore(signer_cert.get(), not_before.get()), 1);
+  ASSERT_EQ(X509_set_notAfter(signer_cert.get(), not_after.get()), 1);
+  ASSERT_EQ(
+      X509_NAME_add_entry_by_txt(
+          X509_get_subject_name(signer_cert.get()), "CN", MBSTRING_ASC,
+          reinterpret_cast<const unsigned char*>("CRL Signer"), -1, -1, 0),
+      1);
+  ASSERT_EQ(
+      X509_set_issuer_name(signer_cert.get(),
+                           X509_get_subject_name(root_cert.value().get())),
+      1);
+  ASSERT_EQ(X509_set_pubkey(signer_cert.get(), signer_key.get()), 1);
+  ASSERT_GT(X509_sign(signer_cert.get(), root_key.get(), EVP_sha256()), 0);
+
+  ErrorOr<std::vector<uint8_t>> root_der =
+      ExportX509CertificateToDer(*root_cert.value());
+  ASSERT_TRUE(root_der);
+  ErrorOr<std::vector<uint8_t>> signer_der_bytes =
+      ExportX509CertificateToDer(*signer_cert);
+  ASSERT_TRUE(signer_der_bytes);
+  std::string signer_der(signer_der_bytes.value().begin(),
+                         signer_der_bytes.value().end());
+
+  std::unique_ptr<TrustStore> trust_store =
+      TrustStore::CreateInstanceForTest(root_der.value());
+
+  // Device path verification must reject a cert lacking digitalSignature KU.
+  ErrorOr<TrustStore::CertificatePathResult> device_path =
+      trust_store->FindCertificatePath({signer_der}, valid_time);
+  ASSERT_FALSE(device_path);
+  EXPECT_EQ(device_path.error().code(), Error::Code::kErrCertsRestrictions);
+
+  // CRL verification must accept the same signer certificate.
+  proto::TbsCrl tbs_crl;
+  tbs_crl.set_version(0);
+  tbs_crl.set_not_before_seconds((now_secs - std::chrono::hours(1)).count());
+  tbs_crl.set_not_after_seconds((now_secs + std::chrono::hours(24)).count());
+
+  proto::CrlBundle bundle;
+  proto::Crl* crl = bundle.add_crls();
+  ASSERT_TRUE(tbs_crl.SerializeToString(crl->mutable_tbs_crl()));
+  crl->set_signer_cert(signer_der);
+  ErrorOr<std::string> signature = SignData(EVP_sha256(), signer_key.get(),
+                                            ByteViewFromString(crl->tbs_crl()));
+  ASSERT_TRUE(signature);
+  crl->set_signature(std::move(signature.value()));
+
+  std::string serialized_bundle;
+  ASSERT_TRUE(bundle.SerializeToString(&serialized_bundle));
+  EXPECT_NE(ParseAndVerifyCRL(serialized_bundle, valid_time, trust_store.get()),
+            nullptr);
+}
+#endif  // !defined(BUILD_WITH_CHROMIUM)
 
 }  // namespace
 }  // namespace openscreen::cast

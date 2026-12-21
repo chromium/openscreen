@@ -480,5 +480,58 @@ TEST_F(CastAuthUtilTest, CRLTestSuite) {
   RunTestSuite("testsuite/testsuite1.pb");
 }
 
+TEST_F(CastAuthUtilTest, AuthFlagsReportNonFatalDiagnostics) {
+  AuthContext context = AuthContext::Create();
+
+  CastAuthFlags nonce_flags = kCastAuthFlagsNone;
+  EXPECT_TRUE(
+      context
+          .VerifySenderNonce("", /*enforce_nonce_checking=*/false, &nonce_flags)
+          .ok());
+  EXPECT_TRUE(HasCastAuthFlag(nonce_flags, CastAuthFlag::kSenderNonceMissing));
+  EXPECT_FALSE(
+      HasCastAuthFlag(nonce_flags, CastAuthFlag::kSenderNonceMismatch));
+
+  nonce_flags = kCastAuthFlagsNone;
+  EXPECT_TRUE(context
+                  .VerifySenderNonce("wrong-nonce",
+                                     /*enforce_nonce_checking=*/false,
+                                     &nonce_flags)
+                  .ok());
+  EXPECT_FALSE(HasCastAuthFlag(nonce_flags, CastAuthFlag::kSenderNonceMissing));
+  EXPECT_TRUE(HasCastAuthFlag(nonce_flags, CastAuthFlag::kSenderNonceMismatch));
+
+  // Missing CRL + SHA-1 digest + long-term expiry grace period.
+  std::vector<uint8_t> signed_data;
+  AuthResponse auth_response = CreateAuthResponse(&signed_data, proto::SHA1);
+  DateTime grace_time = {};
+  grace_time.year = 2037;
+  grace_time.month = 3;
+  grace_time.day = 1;
+  CastAuthFlags auth_flags = kCastAuthFlagsNone;
+  ErrorOr<CastDeviceCertPolicy> result = VerifyCredentialsForTest(
+      auth_response, signed_data, CRLPolicy::kCrlOptional,
+      cast_trust_store_.get(), crl_trust_store_.get(), grace_time,
+      /*enforce_sha256_checking=*/false, &auth_flags);
+  EXPECT_TRUE(result);
+  EXPECT_TRUE(HasCastAuthFlag(auth_flags, CastAuthFlag::kCrlMissing));
+  EXPECT_FALSE(HasCastAuthFlag(auth_flags, CastAuthFlag::kCrlInvalid));
+  EXPECT_TRUE(HasCastAuthFlag(auth_flags, CastAuthFlag::kSha1DigestAlgorithm));
+  EXPECT_TRUE(
+      HasCastAuthFlag(auth_flags, CastAuthFlag::kExpiryGracePeriodUsed));
+
+  // Invalid CRL sets kCrlInvalid (and not kCrlMissing).
+  auth_response.set_crl("not-a-valid-crl-bundle");
+  auth_flags = kCastAuthFlagsNone;
+  result = VerifyCredentialsForTest(
+      auth_response, signed_data, CRLPolicy::kCrlRequired,
+      cast_trust_store_.get(), crl_trust_store_.get(), grace_time,
+      /*enforce_sha256_checking=*/false, &auth_flags);
+  EXPECT_FALSE(result);
+  EXPECT_EQ(result.error().code(), Error::Code::kErrCrlInvalid);
+  EXPECT_FALSE(HasCastAuthFlag(auth_flags, CastAuthFlag::kCrlMissing));
+  EXPECT_TRUE(HasCastAuthFlag(auth_flags, CastAuthFlag::kCrlInvalid));
+}
+
 }  // namespace
 }  // namespace openscreen::cast

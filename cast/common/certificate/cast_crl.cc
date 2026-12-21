@@ -58,8 +58,8 @@ bool VerifyCRL(const proto::Crl& crl,
   }
 
   ErrorOr<TrustStore::CertificatePathResult> maybe_result_path =
-      trust_store->FindCertificatePath({crl.signer_cert()},
-                                       issuer_verification_time);
+      trust_store->FindCrlSignerPath({crl.signer_cert()},
+                                     issuer_verification_time);
   if (!maybe_result_path) {
     OSP_DLOG_WARN << "CRL issuer certificate verification failed: "
                   << maybe_result_path.error();

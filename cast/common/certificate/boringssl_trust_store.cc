@@ -370,6 +370,25 @@ ErrorOr<BoringSSLTrustStore::CertificatePathResult>
 BoringSSLTrustStore::FindCertificatePath(
     const std::vector<std::string>& der_certs,
     const DateTime& time) {
+  return FindCertificatePathInternal(der_certs, time,
+                                     /*enforce_device_leaf_restrictions=*/true);
+}
+
+ErrorOr<BoringSSLTrustStore::CertificatePathResult>
+BoringSSLTrustStore::FindCrlSignerPath(
+    const std::vector<std::string>& der_certs,
+    const DateTime& time) {
+  // CRL signer certificates do not require device-leaf key usage restrictions
+  // and allow any extended key usage (ANY_EKU when using bssl::pki).
+  return FindCertificatePathInternal(
+      der_certs, time, /*enforce_device_leaf_restrictions=*/false);
+}
+
+ErrorOr<BoringSSLTrustStore::CertificatePathResult>
+BoringSSLTrustStore::FindCertificatePathInternal(
+    const std::vector<std::string>& der_certs,
+    const DateTime& time,
+    bool enforce_device_leaf_restrictions) {
   if (der_certs.empty()) {
     return Error(Error::Code::kErrCertsMissing, "Missing DER certificates");
   }
@@ -406,16 +425,18 @@ BoringSSLTrustStore::FindCertificatePath(
   if (X509_ALGOR_cmp(sig_alg, X509_get0_tbs_sigalg(target_cert.get())) != 0) {
     return Error::Code::kErrCertsVerifyGeneric;
   }
-  bssl::UniquePtr<ASN1_BIT_STRING> key_usage = GetKeyUsage(target_cert.get());
-  if (!key_usage) {
-    return Error(Error::Code::kErrCertsRestrictions,
-                 "FindCertificatePath: Failed with no key usage");
-  }
-  int bit =
-      ASN1_BIT_STRING_get_bit(key_usage.get(), KeyUsageBits::kDigitalSignature);
-  if (bit == 0) {
-    return Error(Error::Code::kErrCertsRestrictions,
-                 "FindCertificatePath: Failed to get digital signature");
+  if (enforce_device_leaf_restrictions) {
+    bssl::UniquePtr<ASN1_BIT_STRING> key_usage = GetKeyUsage(target_cert.get());
+    if (!key_usage) {
+      return Error(Error::Code::kErrCertsRestrictions,
+                   "FindCertificatePath: Failed with no key usage");
+    }
+    int bit = ASN1_BIT_STRING_get_bit(key_usage.get(),
+                                      KeyUsageBits::kDigitalSignature);
+    if (bit == 0) {
+      return Error(Error::Code::kErrCertsRestrictions,
+                   "FindCertificatePath: Failed to get digital signature");
+    }
   }
 
   X509* path_head = target_cert.get();

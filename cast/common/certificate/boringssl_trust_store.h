@@ -26,8 +26,16 @@ class BoringSSLTrustStore final : public TrustStore {
   ErrorOr<CertificatePathResult> FindCertificatePath(
       const std::vector<std::string>& der_certs,
       const DateTime& time) override;
+  ErrorOr<CertificatePathResult> FindCrlSignerPath(
+      const std::vector<std::string>& der_certs,
+      const DateTime& time) override;
 
  private:
+  ErrorOr<CertificatePathResult> FindCertificatePathInternal(
+      const std::vector<std::string>& der_certs,
+      const DateTime& time,
+      bool enforce_device_leaf_restrictions);
+
   std::vector<bssl::UniquePtr<X509>> certs_;
 };
 

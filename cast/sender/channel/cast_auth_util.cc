@@ -68,13 +68,19 @@ Error ParseAuthMessage(const CastMessage& challenge_reply,
   return Error::None();
 }
 
+void SetAuthFlag(CastAuthFlags* auth_flags, CastAuthFlag flag) {
+  if (auth_flags) {
+    *auth_flags |= static_cast<CastAuthFlags>(flag);
+  }
+}
 // Maps an error from certificate verification to an error reported to the
-// library client.  If crl_required is set to false, all revocation related
-// errors are ignored.
+// library client.
 //
 // TODO(issuetracker.google.com/193164666): It would be simpler
 // to just pass the underlying verification error directly to the client.
-Error MapToOpenscreenError(const Error& verify_error, bool crl_required) {
+Error MapToOpenscreenError(const Error& verify_error,
+                           CRLPolicy crl_policy,
+                           CastAuthFlags* auth_flags) {
   switch (verify_error.code()) {
     case Error::Code::kErrCertsMissing:
       return Error(
@@ -102,15 +108,28 @@ Error MapToOpenscreenError(const Error& verify_error, bool crl_required) {
                    StrCat("Failed with untrusted certificate: ",
                           verify_error.message()));
     case Error::Code::kErrCrlInvalid:
-      // This error is only encountered if `crl_required` is true.
-      OSP_CHECK(crl_required);
+      // This error is only encountered if CRL is required.
+      OSP_CHECK(crl_policy == CRLPolicy::kCrlRequired);
+      SetAuthFlag(auth_flags, CastAuthFlag::kCrlInvalid);
       return Error(
           Error::Code::kErrCrlInvalid,
           StrCat("Failed to provide a valid CRL: ", verify_error.message()));
     case Error::Code::kErrCertsRevoked:
+      SetAuthFlag(auth_flags, CastAuthFlag::kCertificateRevoked);
       return Error(Error::Code::kErrCertsRevoked,
                    StrCat("Failed certificate revocation check: ",
                           verify_error.message()));
+    case Error::Code::kFallbackCrlInvalid:
+      SetAuthFlag(auth_flags, CastAuthFlag::kInvalidFallbackCrl);
+      return Error(Error::Code::kFallbackCrlInvalid,
+                   StrCat("Failed to provide a valid fallback CRL: ",
+                          verify_error.message()));
+    case Error::Code::kCertsRevokedByFallbackCrl:
+      SetAuthFlag(auth_flags, CastAuthFlag::kCertificateRevokedByFallbackCrl);
+      return Error(
+          Error::Code::kCertsRevokedByFallbackCrl,
+          StrCat("Failed certificate revocation check by fallback CRL: ",
+                 verify_error.message()));
     case Error::Code::kNone:
       return Error::None();
     default:
@@ -122,9 +141,11 @@ Error MapToOpenscreenError(const Error& verify_error, bool crl_required) {
 
 Error VerifyAndMapDigestAlgorithm(HashAlgorithm response_digest_algorithm,
                                   DigestAlgorithm* digest_algorithm,
-                                  bool enforce_sha256_checking) {
+                                  bool enforce_sha256_checking,
+                                  CastAuthFlags* auth_flags) {
   switch (response_digest_algorithm) {
     case proto::SHA1:
+      SetAuthFlag(auth_flags, CastAuthFlag::kSha1DigestAlgorithm);
       if (enforce_sha256_checking) {
         return Error(Error::Code::kCastV2DigestUnsupported,
                      "Unsupported digest algorithm.");
@@ -171,8 +192,12 @@ AuthContext::AuthContext(const std::string& nonce) : nonce_(nonce) {}
 AuthContext::~AuthContext() {}
 
 Error AuthContext::VerifySenderNonce(const std::string& nonce_response,
-                                     bool enforce_nonce_checking) const {
+                                     bool enforce_nonce_checking,
+                                     CastAuthFlags* auth_flags) const {
   if (nonce_ != nonce_response) {
+    SetAuthFlag(auth_flags, nonce_response.empty()
+                                ? CastAuthFlag::kSenderNonceMissing
+                                : CastAuthFlag::kSenderNonceMismatch);
     if (enforce_nonce_checking) {
       return Error(Error::Code::kCastV2SenderNonceMismatch,
                    "Sender nonce mismatched.");
@@ -226,7 +251,8 @@ ErrorOr<CastDeviceCertPolicy> VerifyCredentialsImpl(
     TrustStore* cast_trust_store,
     TrustStore* crl_trust_store,
     const DateTime& verification_time,
-    bool enforce_sha256_checking);
+    bool enforce_sha256_checking,
+    CastAuthFlags* auth_flags);
 
 ErrorOr<CastDeviceCertPolicy> AuthenticateChallengeReplyImpl(
     const CastMessage& challenge_reply,
@@ -235,7 +261,11 @@ ErrorOr<CastDeviceCertPolicy> AuthenticateChallengeReplyImpl(
     const CRLPolicy& crl_policy,
     TrustStore* cast_trust_store,
     TrustStore* crl_trust_store,
-    const DateTime& verification_time) {
+    const DateTime& verification_time,
+    CastAuthFlags* auth_flags) {
+  if (auth_flags) {
+    *auth_flags = kCastAuthFlagsNone;
+  }
   DeviceAuthMessage auth_message;
   Error result = ParseAuthMessage(challenge_reply, &auth_message);
   if (!result.ok()) {
@@ -251,7 +281,9 @@ ErrorOr<CastDeviceCertPolicy> AuthenticateChallengeReplyImpl(
   const AuthResponse& response = auth_message.response();
   const std::string& nonce_response = response.sender_nonce();
 
-  result = auth_context.VerifySenderNonce(nonce_response);
+  result = auth_context.VerifySenderNonce(nonce_response,
+                                          /*enforce_nonce_checking=*/false,
+                                          auth_flags);
   if (!result.ok()) {
     return result;
   }
@@ -267,7 +299,7 @@ ErrorOr<CastDeviceCertPolicy> AuthenticateChallengeReplyImpl(
 
   return VerifyCredentialsImpl(response, nonce_plus_peer_cert_der.value(),
                                crl_policy, cast_trust_store, crl_trust_store,
-                               verification_time, false);
+                               verification_time, false, auth_flags);
 }
 
 ErrorOr<CastDeviceCertPolicy> AuthenticateChallengeReply(
@@ -275,13 +307,14 @@ ErrorOr<CastDeviceCertPolicy> AuthenticateChallengeReply(
     const ParsedCertificate& peer_cert,
     const AuthContext& auth_context,
     TrustStore* cast_trust_store,
-    TrustStore* crl_trust_store) {
+    TrustStore* crl_trust_store,
+    CastAuthFlags* auth_flags) {
   DateTime now = {};
   OSP_CHECK(DateTimeFromSeconds(GetWallTimeSinceUnixEpoch().count(), &now));
   CRLPolicy policy = CRLPolicy::kCrlOptional;
   return AuthenticateChallengeReplyImpl(challenge_reply, peer_cert,
                                         auth_context, policy, cast_trust_store,
-                                        crl_trust_store, now);
+                                        crl_trust_store, now, auth_flags);
 }
 
 ErrorOr<CastDeviceCertPolicy> AuthenticateChallengeReplyForTest(
@@ -291,10 +324,11 @@ ErrorOr<CastDeviceCertPolicy> AuthenticateChallengeReplyForTest(
     CRLPolicy crl_policy,
     TrustStore* cast_trust_store,
     TrustStore* crl_trust_store,
-    const DateTime& verification_time) {
+    const DateTime& verification_time,
+    CastAuthFlags* auth_flags) {
   return AuthenticateChallengeReplyImpl(
       challenge_reply, peer_cert, auth_context, crl_policy, cast_trust_store,
-      crl_trust_store, verification_time);
+      crl_trust_store, verification_time, auth_flags);
 }
 
 // This function does the following
@@ -321,7 +355,8 @@ ErrorOr<CastDeviceCertPolicy> VerifyCredentialsImpl(
     TrustStore* cast_trust_store,
     TrustStore* crl_trust_store,
     const DateTime& verification_time,
-    bool enforce_sha256_checking) {
+    bool enforce_sha256_checking,
+    CastAuthFlags* auth_flags) {
   if (response.signature().empty() && !signature_input.empty()) {
     return Error(Error::Code::kCastV2SignatureEmpty, "Signature is empty.");
   }
@@ -335,28 +370,40 @@ ErrorOr<CastDeviceCertPolicy> VerifyCredentialsImpl(
 
   // Parse the CRL.
   std::unique_ptr<CastCRL> crl;
-  if (!response.crl().empty()) {
+  if (response.crl().empty()) {
+    SetAuthFlag(auth_flags, CastAuthFlag::kCrlMissing);
+  } else {
     crl = ParseAndVerifyCRL(response.crl(), verification_time, crl_trust_store);
+    if (!crl) {
+      SetAuthFlag(auth_flags, CastAuthFlag::kCrlInvalid);
+    }
   }
 
   // Perform certificate verification.
   CastDeviceCertPolicy device_policy;
   std::unique_ptr<ParsedCertificate> target_cert;
-  Error verify_result =
-      VerifyDeviceCert(cert_chain, verification_time, &target_cert,
-                       &device_policy, crl.get(), crl_policy, cast_trust_store);
+  CertVerificationDiagnostics diagnostics;
+  Error verify_result = VerifyDeviceCert(
+      cert_chain, verification_time, &target_cert, &device_policy, crl.get(),
+      /*fallback_crl=*/nullptr, crl_policy, cast_trust_store, &diagnostics);
+  if (diagnostics.used_expiry_grace_period) {
+    SetAuthFlag(auth_flags, CastAuthFlag::kExpiryGracePeriodUsed);
+  }
+  if (diagnostics.used_fallback_crl) {
+    SetAuthFlag(auth_flags, CastAuthFlag::kCertificateAcceptedByFallbackCrl);
+  }
 
   // Handle and report errors.
-  Error result = MapToOpenscreenError(verify_result,
-                                      crl_policy == CRLPolicy::kCrlRequired);
+  Error result = MapToOpenscreenError(verify_result, crl_policy, auth_flags);
   if (!result.ok()) {
     return result;
   }
 
   // The certificate is verified at this point.
   DigestAlgorithm digest_algorithm;
-  Error digest_result = VerifyAndMapDigestAlgorithm(
-      response.hash_algorithm(), &digest_algorithm, enforce_sha256_checking);
+  Error digest_result =
+      VerifyAndMapDigestAlgorithm(response.hash_algorithm(), &digest_algorithm,
+                                  enforce_sha256_checking, auth_flags);
   if (!digest_result.ok()) {
     return digest_result;
   }
@@ -377,14 +424,18 @@ ErrorOr<CastDeviceCertPolicy> VerifyCredentials(
     TrustStore* cast_trust_store,
     TrustStore* crl_trust_store,
     bool enforce_revocation_checking,
-    bool enforce_sha256_checking) {
+    bool enforce_sha256_checking,
+    CastAuthFlags* auth_flags) {
+  if (auth_flags) {
+    *auth_flags = kCastAuthFlagsNone;
+  }
   DateTime now = {};
   OSP_CHECK(DateTimeFromSeconds(GetWallTimeSinceUnixEpoch().count(), &now));
   CRLPolicy policy = (enforce_revocation_checking) ? CRLPolicy::kCrlRequired
                                                    : CRLPolicy::kCrlOptional;
   return VerifyCredentialsImpl(response, signature_input, policy,
                                cast_trust_store, crl_trust_store, now,
-                               enforce_sha256_checking);
+                               enforce_sha256_checking, auth_flags);
 }
 
 ErrorOr<CastDeviceCertPolicy> VerifyCredentialsForTest(
@@ -394,10 +445,14 @@ ErrorOr<CastDeviceCertPolicy> VerifyCredentialsForTest(
     TrustStore* cast_trust_store,
     TrustStore* crl_trust_store,
     const DateTime& verification_time,
-    bool enforce_sha256_checking) {
-  return VerifyCredentialsImpl(response, signature_input, crl_policy,
-                               cast_trust_store, crl_trust_store,
-                               verification_time, enforce_sha256_checking);
+    bool enforce_sha256_checking,
+    CastAuthFlags* auth_flags) {
+  if (auth_flags) {
+    *auth_flags = kCastAuthFlagsNone;
+  }
+  return VerifyCredentialsImpl(
+      response, signature_input, crl_policy, cast_trust_store, crl_trust_store,
+      verification_time, enforce_sha256_checking, auth_flags);
 }
 
 }  // namespace openscreen::cast
