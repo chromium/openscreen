@@ -3,8 +3,9 @@
 // found in the LICENSE file.
 
 //! Sans-I/O OSP receiver engine: optional authentication, capability
-//! advertisement, presentation control, offer negotiation, and remoting
-//! delivery.
+//! advertisement, offer negotiation, and media frame delivery.
+
+use std::collections::HashSet;
 
 use osp_messages::{
     encode_framed_message, AgentCapabilities, AgentInfo, AudioEncodingOffer, AuthStatusResult,
@@ -136,6 +137,7 @@ pub struct ReceiverOutput {
 }
 
 struct ActiveReceiverSession {
+    mode: SessionMode,
     streaming_session_id: u64,
     remote_playback_id: Option<u64>,
     audio_encoding_id: Option<u64>,
@@ -145,6 +147,9 @@ struct ActiveReceiverSession {
     audio_time_scale: u64,
     data_time_scale: u64,
     decoded_video_frames: u64,
+    lost_video_frames: u64,
+    received_seqs: HashSet<u64>,
+    keyframe_needed: bool,
     paused: bool,
     muted: bool,
     volume: f64,
@@ -157,11 +162,13 @@ struct ActiveReceiverSession {
 
 impl ActiveReceiverSession {
     fn new(
+        mode: SessionMode,
         streaming_session_id: u64,
         remote_playback_id: Option<u64>,
         negotiated: &NegotiatedStreams,
     ) -> Self {
         Self {
+            mode,
             streaming_session_id,
             remote_playback_id,
             audio_encoding_id: negotiated.audio.as_ref().map(|a| a.encoding_id),
@@ -171,6 +178,9 @@ impl ActiveReceiverSession {
             audio_time_scale: negotiated.audio.as_ref().map_or(48_000, |a| a.time_scale.max(1)),
             data_time_scale: negotiated.data.as_ref().map_or(1_000_000, |d| d.time_scale.max(1)),
             decoded_video_frames: 0,
+            lost_video_frames: 0,
+            received_seqs: HashSet::new(),
+            keyframe_needed: false,
             paused: false,
             muted: false,
             volume: 1.0,
@@ -257,6 +267,15 @@ impl OspReceiverEngine {
         Ok(out)
     }
 
+    pub fn on_stream_reset(&mut self, stream_id: u64) {
+        self.demuxer.reset_stream(stream_id);
+        if let Some(sess) = &mut self.active_session
+            && sess.mode == SessionMode::Mirroring
+        {
+            sess.lost_video_frames += 1;
+        }
+    }
+
     pub fn build_periodic_telemetry(
         &mut self,
         now_us: u64,
@@ -288,12 +307,16 @@ impl OspReceiverEngine {
                 video: vec![ReceiverStatsVideo {
                     encoding_id: vid_id,
                     cumulative_decoded_frames: Some(sess.decoded_video_frames),
-                    cumulative_lost_frames: Some(0),
+                    cumulative_lost_frames: Some(sess.lost_video_frames),
                     cumulative_buffer_delay_us: Some(queued_u64.saturating_mul(16_666)),
                     cumulative_decode_delay_us: Some(3_500),
                     remote_buffer_status: Some(buffer_status),
-                    keyframe_needed: Some(false),
-                    target_playout_delay_us: Some(200_000),
+                    keyframe_needed: Some(sess.keyframe_needed),
+                    target_playout_delay_us: Some(if sess.mode == SessionMode::Mirroring {
+                        50_000
+                    } else {
+                        200_000
+                    }),
                 }],
             };
             messages.push(OutboundMessage::control(encode_framed_message(&stats)?));
@@ -535,6 +558,7 @@ impl OspReceiverEngine {
                     return Ok(());
                 }
                 let mut sess = ActiveReceiverSession::new(
+                    SessionMode::Remoting,
                     remoting_offer.streaming_session_id,
                     Some(remote_playback_id),
                     &negotiated,
@@ -574,6 +598,45 @@ impl OspReceiverEngine {
                         Box::new(PlaybackControlUpdate::from_controls(remote_playback_id, c))
                     }),
                 });
+            }
+            OspMessage::StreamingSessionStartRequest { request_id, params } => {
+                if !self.authenticated {
+                    return Err(ProtoError::Unauthenticated);
+                }
+                let negotiated = negotiate_offers(&self.cfg, &params.stream_offers);
+                let result = if negotiated.requests.is_empty() {
+                    OspResult::PermanentError
+                } else {
+                    self.active_session = Some(ActiveReceiverSession::new(
+                        SessionMode::Mirroring,
+                        params.streaming_session_id,
+                        None,
+                        &negotiated,
+                    ));
+                    OspResult::Success
+                };
+                Self::push_control(
+                    out,
+                    &OspMessage::StreamingSessionStartResponse {
+                        request_id,
+                        params: StreamingSessionStartResponseParams {
+                            result,
+                            stream_requests: negotiated.requests,
+                            desired_stats_interval_us: params.desired_stats_interval_us,
+                        },
+                    },
+                )?;
+                if result == OspResult::Success {
+                    out.events.push(ReceiverEvent::SessionStarted {
+                        mode: SessionMode::Mirroring,
+                        session_id: params.streaming_session_id,
+                        remote_playback_id: None,
+                        video_config: negotiated.video.map(Box::new),
+                        audio_config: negotiated.audio.map(Box::new),
+                        data_config: negotiated.data.map(Box::new),
+                        initial_controls: None,
+                    });
+                }
             }
             OspMessage::RemotePlaybackModifyRequest {
                 request_id,
@@ -619,6 +682,7 @@ impl OspReceiverEngine {
                 if remote_playback_id > active_rp_id {
                     if controls.seek.is_some() || controls.fast_seek.is_some() {
                         sess.remote_playback_id = Some(remote_playback_id);
+                        sess.received_seqs.clear();
                     } else {
                         Self::push_control(
                             out,
@@ -646,6 +710,7 @@ impl OspReceiverEngine {
                 let update = PlaybackControlUpdate::from_controls(remote_playback_id, &controls);
                 if let Some(seek_sec) = update.seek_seconds {
                     sess.position_sec = seek_sec;
+                    sess.received_seqs.clear();
                 }
 
                 let state = Self::snapshot_remote_state(sess, 0);
@@ -660,13 +725,29 @@ impl OspReceiverEngine {
                 out.events.push(ReceiverEvent::ControlsUpdated(update));
             }
             OspMessage::VideoFrame(vf) => {
-                let Some(sess) = &self.active_session else {
+                let Some(sess) = &mut self.active_session else {
                     return Err(ProtoError::InvalidSession);
                 };
                 if sess.video_encoding_id != Some(vf.encoding_id) {
                     return Ok(());
                 }
                 let is_keyframe = vf.depends_on.is_empty();
+                let deps_satisfied = is_keyframe
+                    || vf.depends_on.iter().all(|&rel| {
+                        vf.sequence_number
+                            .checked_add_signed(rel)
+                            .is_some_and(|ref_seq| sess.received_seqs.contains(&ref_seq))
+                    });
+                if sess.mode == SessionMode::Mirroring && !deps_satisfied {
+                    sess.lost_video_frames += 1;
+                    sess.keyframe_needed = true;
+                    return Ok(());
+                }
+                if is_keyframe {
+                    sess.keyframe_needed = false;
+                }
+                sess.received_seqs.insert(vf.sequence_number);
+
                 out.events.push(ReceiverEvent::VideoFrameReady {
                     sequence_number: vf.sequence_number,
                     pts_us: ticks_to_us(vf.start_time, sess.video_time_scale),
@@ -727,6 +808,15 @@ impl OspReceiverEngine {
                     },
                 )?;
                 out.events.push(ReceiverEvent::SessionTerminated { session_id: sess_id });
+            }
+            OspMessage::StreamingSessionTerminateRequest { request_id, streaming_session_id } => {
+                self.active_session = None;
+                Self::push_control(
+                    out,
+                    &OspMessage::StreamingSessionTerminateResponse { request_id },
+                )?;
+                out.events
+                    .push(ReceiverEvent::SessionTerminated { session_id: streaming_session_id });
             }
             _ => {}
         }

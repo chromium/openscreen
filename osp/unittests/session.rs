@@ -4,13 +4,16 @@
 
 //! Tests for the sans-I/O controller and receiver engines.
 
+use std::error::Error;
+
 use crate::streaming_messages::{hdr10_color, hdr_capabilities, hdr_remoting_offer};
 use osp::messages::{
     decode_framed_message, encode_framed_message, AuthSpake2PskStatus, AuthStatusResult,
     BitstreamFormat, ChangedTextTrack, ConnectionMessage, MediaErrorCode, MediaStreamOffer,
     MediaTimelineRange, OspMessage, OspResult, ReceiverStatsVideo, RemotePlaybackControls,
-    RemotePlaybackState, StreamingBufferStatus, StreamingSessionStartResponseParams, TextTrackCue,
-    TextTrackMode, UrlAvailability, VideoEncodingOffer, VideoFrame, VideoResolution,
+    RemotePlaybackState, StreamingBufferStatus, StreamingSessionStartParams,
+    StreamingSessionStartResponseParams, TextTrackCue, TextTrackMode, UrlAvailability,
+    VideoEncodingOffer, VideoFrame, VideoResolution,
 };
 use osp::session::{
     ControllerAuthenticator, ControllerEvent, MediaStreamKind, OspControllerEngine,
@@ -259,7 +262,7 @@ fn test_controller_remoting_offer_queue_and_epochs() {
     expect_eq!(ctrl.active_remote_playback_id(), Some(1));
 
     let v0 = ctrl
-        .queue_video_frame_with_hdr_metadata(0, Some(3_000), true, vec![0x65], Some(vec![9]))
+        .queue_video_frame_with_hdr_metadata(0, Some(3_000), true, vec![0x65], Some(vec![9]), 0, 0)
         .unwrap();
     expect_eq!(
         v0.outbound_messages[0].target,
@@ -379,7 +382,7 @@ fn test_sans_io_remoting_end_to_end() {
     let rx_start = rx.on_stream_data(2, &rem_start.bytes, false).unwrap();
     expect_eq!(rx_start.events.len(), 1);
 
-    let f0 = ctrl.queue_video_frame(0, Some(3_000), true, vec![0x65, 1]).unwrap();
+    let f0 = ctrl.queue_video_frame(0, Some(3_000), true, vec![0x65, 1], 1_000, 0).unwrap();
     expect_eq!(
         f0.outbound_messages[0].target,
         StreamTarget::OrderedMediaStream {
@@ -534,6 +537,8 @@ fn test_sans_io_multi_track_hdr_remoting() {
             true,
             vec![0, 0, 0, 1, 0x26],
             Some(hdr10_plus.clone()),
+            0,
+            0,
         )
         .unwrap();
     match &rx.on_stream_data(11, &vf.outbound_messages[0].bytes, false).unwrap().events[..] {
@@ -650,5 +655,130 @@ fn test_receiver_rejects_unsupported_codecs() {
             other => panic!("unexpected response: {other:?}"),
         }
         expect_true!(ctrl.on_stream_data(3, &msg.bytes, false).unwrap().events.is_empty());
+    }
+}
+
+#[gtest(OspTest, MirroringPerFrameStreamsAndDeadlineExpiry)]
+fn test_mirroring_per_frame_streams_and_deadline_expiry() {
+    let mut ctrl = OspControllerEngine::new();
+    let mut rx = OspReceiverEngine::new(OspReceiverConfig::default());
+
+    let mir_start = ctrl.start_mirroring_session("avc1.640028", 1280, 720, 90_000, &[]).unwrap();
+    expect_eq!(ctrl.active_remote_playback_id(), None);
+    let rx_mir = rx.on_stream_data(2, &mir_start.bytes, false).unwrap();
+    if let ReceiverEvent::SessionStarted { mode, .. } = &rx_mir.events[0] {
+        expect_eq!(*mode, SessionMode::Mirroring);
+    } else {
+        panic!("expected Mirroring SessionStarted");
+    }
+    let ctrl_started =
+        ctrl.on_stream_data(3, &rx_mir.outbound_messages[0].bytes, false).unwrap().events;
+    expect_true!(matches!(
+        ctrl_started.as_slice(),
+        [ControllerEvent::SessionStarted { mode: SessionMode::Mirroring, .. }]
+    ));
+
+    let m0 = ctrl.queue_video_frame(0, Some(1_500), true, vec![0x65], 10_000, 16_667).unwrap();
+    expect_eq!(
+        m0.outbound_messages[0].target,
+        StreamTarget::PerFrameUnidirectional {
+            sequence_number: 0,
+            is_keyframe: true,
+            deadline_us: 26_667,
+        }
+    );
+    expect_eq!(rx.on_stream_data(4, &m0.outbound_messages[0].bytes, true).unwrap().events.len(), 2);
+    ctrl.mark_frame_delivered(0);
+
+    let _m1 =
+        ctrl.queue_video_frame(1_500, Some(1_500), false, vec![0x41], 20_000, 16_667).unwrap();
+    let m2 = ctrl.queue_video_frame(3_000, Some(1_500), true, vec![0x65], 25_000, 16_667).unwrap();
+    expect_eq!(m2.cancelled_frame_sequences, vec![1]);
+
+    // Missing reference frame resets stream and triggers PLI telemetry.
+    rx.on_stream_reset(5);
+    let _p_missing =
+        ctrl.queue_video_frame(4_500, Some(1_500), false, vec![0x41], 30_000, 16_667).unwrap();
+    expect_eq!(ctrl.expire_overdue_frames(50_000), vec![2, 3]);
+
+    let dropped_delta = OspMessage::VideoFrame(VideoFrame {
+        encoding_id: 200,
+        sequence_number: 99,
+        depends_on: vec![-1],
+        start_time: 6_000,
+        duration: None,
+        payload: vec![0x41],
+        video_rotation: None,
+        hdr_dynamic_metadata: None,
+    });
+    expect_true!(rx
+        .on_stream_data(8, &encode_framed_message(&dropped_delta).unwrap(), false)
+        .unwrap()
+        .events
+        .is_empty());
+    let telem = rx.build_periodic_telemetry(60_000, 1, 1, 0.0).unwrap();
+    let ctrl_telem = ctrl.on_stream_data(3, &telem[0].bytes, false).unwrap().events;
+    expect_true!(matches!(
+        ctrl_telem.as_slice(),
+        [ControllerEvent::ReceiverStats { lost_frames: 2, keyframe_needed: true, .. }]
+    ));
+
+    let term = ctrl.terminate_session().unwrap();
+    let rx_term = rx.on_stream_data(2, &term.bytes, false).unwrap();
+    let ctrl_term = ctrl.on_stream_data(3, &rx_term.outbound_messages[0].bytes, false).unwrap();
+    expect_true!(matches!(ctrl_term.events.as_slice(), [ControllerEvent::SessionTerminated]));
+}
+
+#[gtest(OspTest, ReceiverHandlesDependsOnOverflowAndDimensionClamping)]
+fn test_receiver_handles_depends_on_overflow_and_dimension_clamping() {
+    let cbor_err = ProtoError::from(osp::cbor::CborError::Malformed);
+    expect_true!(!cbor_err.to_string().is_empty());
+    expect_true!(cbor_err.source().is_some());
+
+    let mut rx = OspReceiverEngine::new(OspReceiverConfig::default());
+    let oversized_start = OspMessage::StreamingSessionStartRequest {
+        request_id: 99,
+        params: StreamingSessionStartParams {
+            streaming_session_id: 1,
+            stream_offers: vec![MediaStreamOffer {
+                media_stream_id: 1,
+                video: vec![VideoEncodingOffer {
+                    encoding_id: 7,
+                    codec_name: "avc1.640028".to_owned(),
+                    time_scale: 90_000,
+                    resolution: Some(VideoResolution {
+                        width: u64::from(u32::MAX) + 10,
+                        height: u64::from(u32::MAX) + 20,
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            desired_stats_interval_us: 100_000,
+        },
+    };
+    let rx_start =
+        rx.on_stream_data(2, &encode_framed_message(&oversized_start).unwrap(), false).unwrap();
+    match &rx_start.events[..] {
+        [ReceiverEvent::SessionStarted { video_config: Some(cfg), .. }] => {
+            expect_eq!(cfg.width, u32::MAX);
+            expect_eq!(cfg.height, u32::MAX);
+        }
+        other => panic!("expected SessionStarted, got {other:?}"),
+    }
+
+    for (seq, dep) in [(1_u64, -5_i64), (u64::MAX, 1_i64)] {
+        let frame = OspMessage::VideoFrame(VideoFrame {
+            encoding_id: 7,
+            sequence_number: seq,
+            depends_on: vec![dep],
+            start_time: 0,
+            duration: None,
+            payload: vec![0x41],
+            video_rotation: None,
+            hdr_dynamic_metadata: None,
+        });
+        let out = rx.on_stream_data(5, &encode_framed_message(&frame).unwrap(), false).unwrap();
+        expect_true!(out.events.is_empty());
     }
 }

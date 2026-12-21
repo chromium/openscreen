@@ -2,8 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Sans-I/O OSP controller engine: optional authentication, capability
-//! discovery, session start, playback control, and media frame queuing.
+//! Sans-I/O OSP controller engine: optional authentication, session start,
+//! playback control, and media frame queuing.
+
+use std::collections::HashMap;
 
 use osp_messages::{
     encode_framed_message, AgentInfo, AudioFrame, AuthStatusResult, DataFrame, MediaStreamOffer,
@@ -48,7 +50,14 @@ pub enum ControllerEvent {
 #[must_use]
 pub struct ControllerOutput {
     pub outbound_messages: Vec<OutboundMessage>,
+    pub cancelled_frame_sequences: Vec<u64>,
     pub events: Vec<ControllerEvent>,
+}
+
+#[derive(Debug, Copy, Clone)]
+struct InFlightMirroringFrame {
+    deadline_us: u64,
+    is_keyframe: bool,
 }
 
 #[must_use]
@@ -67,6 +76,7 @@ pub struct OspControllerEngine {
     next_video_seq: u64,
     next_data_seq: u64,
     last_buffer_status: StreamingBufferStatus,
+    in_flight_frames: HashMap<u64, InFlightMirroringFrame>,
 }
 
 impl Default for OspControllerEngine {
@@ -105,6 +115,7 @@ impl OspControllerEngine {
             next_video_seq: 0,
             next_data_seq: 0,
             last_buffer_status: StreamingBufferStatus::EnoughData,
+            in_flight_frames: HashMap::new(),
         }
     }
 
@@ -238,6 +249,50 @@ impl OspControllerEngine {
         Ok(OutboundMessage::control(encode_framed_message(&req)?))
     }
 
+    pub fn start_mirroring_session(
+        &mut self,
+        codec_name: &str,
+        width: u32,
+        height: u32,
+        time_scale: u64,
+        extra_data: &[u8],
+    ) -> Result<OutboundMessage, ProtoError> {
+        self.mode = Some(SessionMode::Mirroring);
+        self.streaming_session_id += 1;
+        self.video_offered = true;
+        self.next_video_seq = 0;
+        self.in_flight_frames.clear();
+        let req = OspMessage::StreamingSessionStartRequest {
+            request_id: self.alloc_request_id(),
+            params: StreamingSessionStartParams {
+                streaming_session_id: self.streaming_session_id,
+                stream_offers: vec![MediaStreamOffer {
+                    media_stream_id: 1,
+                    display_name: Some("Open Screen Rust Low-Latency Mirroring".to_owned()),
+                    audio: Vec::new(),
+                    video: vec![VideoEncodingOffer {
+                        encoding_id: self.video_encoding_id,
+                        codec_name: codec_name.to_owned(),
+                        time_scale,
+                        resolution: Some(VideoResolution {
+                            width: u64::from(width),
+                            height: u64::from(height),
+                        }),
+                        codec_config: if extra_data.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![extra_data.to_vec()]
+                        },
+                        ..Default::default()
+                    }],
+                    data: Vec::new(),
+                }],
+                desired_stats_interval_us: 100_000,
+            },
+        };
+        Ok(OutboundMessage::control(encode_framed_message(&req)?))
+    }
+
     pub fn modify_remote_playback(
         &mut self,
         controls: RemotePlaybackControls,
@@ -263,6 +318,8 @@ impl OspControllerEngine {
         duration_ticks: Option<u64>,
         is_keyframe: bool,
         payload: Vec<u8>,
+        now_us: u64,
+        mirroring_budget_us: u64,
     ) -> Result<ControllerOutput, ProtoError> {
         self.queue_video_frame_with_hdr_metadata(
             start_time_ticks,
@@ -270,11 +327,14 @@ impl OspControllerEngine {
             is_keyframe,
             payload,
             None,
+            now_us,
+            mirroring_budget_us,
         )
     }
 
     /// Like `queue_video_frame`, but attaches ITU-T T.35 dynamic HDR metadata
     /// (for example HDR10+) to the frame.
+    #[allow(clippy::too_many_arguments)]
     pub fn queue_video_frame_with_hdr_metadata(
         &mut self,
         start_time_ticks: u64,
@@ -282,12 +342,29 @@ impl OspControllerEngine {
         is_keyframe: bool,
         payload: Vec<u8>,
         hdr_dynamic_metadata: Option<Vec<u8>>,
+        now_us: u64,
+        mirroring_budget_us: u64,
     ) -> Result<ControllerOutput, ProtoError> {
-        if self.mode != Some(SessionMode::Remoting) || !self.video_offered {
+        let Some(mode) = self.mode else {
+            return Err(ProtoError::InvalidSession);
+        };
+        if !matches!(mode, SessionMode::Remoting | SessionMode::Mirroring) || !self.video_offered {
             return Err(ProtoError::InvalidSession);
         }
         let seq = self.next_video_seq;
         self.next_video_seq += 1;
+
+        let mut cancelled = Vec::new();
+        if mode == SessionMode::Mirroring && is_keyframe {
+            self.in_flight_frames.retain(|&old_seq, info| {
+                if info.is_keyframe {
+                    true
+                } else {
+                    cancelled.push(old_seq);
+                    false
+                }
+            });
+        }
 
         let vf = OspMessage::VideoFrame(VideoFrame {
             encoding_id: self.video_encoding_id,
@@ -301,16 +378,27 @@ impl OspControllerEngine {
         });
         let bytes = encode_framed_message(&vf)?;
 
-        let target = StreamTarget::OrderedMediaStream {
-            epoch_id: self.remote_playback_id,
-            kind: MediaStreamKind::Video,
-            encoding_id: self.video_encoding_id,
+        let target = if mode == SessionMode::Mirroring {
+            let deadline_us = now_us.saturating_add(mirroring_budget_us);
+            self.in_flight_frames.insert(seq, InFlightMirroringFrame { deadline_us, is_keyframe });
+            StreamTarget::PerFrameUnidirectional { sequence_number: seq, is_keyframe, deadline_us }
+        } else {
+            StreamTarget::OrderedMediaStream {
+                epoch_id: self.remote_playback_id,
+                kind: MediaStreamKind::Video,
+                encoding_id: self.video_encoding_id,
+            }
         };
 
         Ok(ControllerOutput {
             outbound_messages: vec![OutboundMessage::new(target, bytes)],
+            cancelled_frame_sequences: cancelled,
             events: Vec::new(),
         })
+    }
+
+    pub fn mark_frame_delivered(&mut self, sequence_number: u64) {
+        self.in_flight_frames.remove(&sequence_number);
     }
 
     /// Queues an `audio-frame` for the audio encoding offered in
@@ -379,6 +467,21 @@ impl OspControllerEngine {
         })
     }
 
+    #[must_use]
+    pub fn expire_overdue_frames(&mut self, now_us: u64) -> Vec<u64> {
+        let mut expired = Vec::new();
+        self.in_flight_frames.retain(|&seq, info| {
+            if now_us >= info.deadline_us {
+                expired.push(seq);
+                false
+            } else {
+                true
+            }
+        });
+        expired.sort_unstable();
+        expired
+    }
+
     pub fn terminate_session(&mut self) -> Result<OutboundMessage, ProtoError> {
         let Some(mode) = self.mode.take() else {
             return Err(ProtoError::InvalidSession);
@@ -394,7 +497,10 @@ impl OspControllerEngine {
                 remote_playback_id: self.remote_playback_id,
                 reason: 11,
             },
-            SessionMode::Mirroring => return Err(ProtoError::InvalidSession),
+            SessionMode::Mirroring => OspMessage::StreamingSessionTerminateRequest {
+                request_id: self.alloc_request_id(),
+                streaming_session_id: self.streaming_session_id,
+            },
         };
         Ok(OutboundMessage::control(encode_framed_message(&msg)?))
     }
@@ -461,6 +567,15 @@ impl OspControllerEngine {
                         out.events.push(ControllerEvent::RemoteStateUpdated(st));
                     }
                 }
+                OspMessage::StreamingSessionStartResponse { params, .. } => {
+                    if params.result == OspResult::Success {
+                        out.events.push(ControllerEvent::SessionStarted {
+                            mode: SessionMode::Mirroring,
+                            session_id: self.streaming_session_id,
+                            remote_playback_id: None,
+                        });
+                    }
+                }
                 OspMessage::RemotePlaybackModifyResponse { state: Some(st), .. }
                 | OspMessage::RemotePlaybackStateEvent { state: st, .. } => {
                     out.events.push(ControllerEvent::RemoteStateUpdated(st));
@@ -480,7 +595,8 @@ impl OspControllerEngine {
                     }
                 }
                 OspMessage::PresentationTerminationResponse { .. }
-                | OspMessage::RemotePlaybackTerminationResponse { .. } => {
+                | OspMessage::RemotePlaybackTerminationResponse { .. }
+                | OspMessage::StreamingSessionTerminateResponse { .. } => {
                     out.events.push(ControllerEvent::SessionTerminated);
                 }
                 _ => {}
