@@ -308,13 +308,14 @@ ErrorOr<CastDeviceCertPolicy> AuthenticateChallengeReply(
     const AuthContext& auth_context,
     TrustStore* cast_trust_store,
     TrustStore* crl_trust_store,
-    CastAuthFlags* auth_flags) {
+    CastAuthFlags* auth_flags,
+    CRLPolicy crl_policy) {
+  OSP_CHECK(crl_policy != CRLPolicy::kCrlRequiredWithFallback);
   DateTime now = {};
   OSP_CHECK(DateTimeFromSeconds(GetWallTimeSinceUnixEpoch().count(), &now));
-  CRLPolicy policy = CRLPolicy::kCrlOptional;
-  return AuthenticateChallengeReplyImpl(challenge_reply, peer_cert,
-                                        auth_context, policy, cast_trust_store,
-                                        crl_trust_store, now, auth_flags);
+  return AuthenticateChallengeReplyImpl(
+      challenge_reply, peer_cert, auth_context, crl_policy, cast_trust_store,
+      crl_trust_store, now, auth_flags);
 }
 
 ErrorOr<CastDeviceCertPolicy> AuthenticateChallengeReplyForTest(

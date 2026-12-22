@@ -88,7 +88,8 @@ ErrorOr<CastDeviceCertPolicy> AuthenticateChallengeReply(
     const AuthContext& auth_context,
     TrustStore* cast_trust_store,
     TrustStore* crl_trust_store,
-    CastAuthFlags* auth_flags = nullptr);
+    CastAuthFlags* auth_flags = nullptr,
+    CRLPolicy crl_policy = CRLPolicy::kCrlOptional);
 
 // Exposed for testing only.
 //

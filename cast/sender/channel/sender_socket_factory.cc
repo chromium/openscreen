@@ -4,6 +4,9 @@
 
 #include "cast/sender/public/sender_socket_factory.h"
 
+#include <algorithm>
+#include <utility>
+
 #include "cast/common/channel/proto/cast_channel.pb.h"
 #include "cast/common/public/trust_store.h"
 #include "cast/sender/channel/cast_auth_util.h"
@@ -33,17 +36,21 @@ SenderSocketFactory::SenderSocketFactory(Client& client,
     : SenderSocketFactory(client,
                           task_runner,
                           CastTrustStore::Create(),
-                          CastCRLTrustStore::Create()) {}
+                          CastCRLTrustStore::Create(),
+                          &Clock::now) {}
 
 SenderSocketFactory::SenderSocketFactory(
     Client& client,
     TaskRunner& task_runner,
     std::unique_ptr<TrustStore> cast_trust_store,
-    std::unique_ptr<TrustStore> crl_trust_store)
+    std::unique_ptr<TrustStore> crl_trust_store,
+    ClockNowFunctionPtr now_function)
     : client_(client),
       task_runner_(task_runner),
+      now_function_(now_function),
       cast_trust_store_(std::move(cast_trust_store)),
       crl_trust_store_(std::move(crl_trust_store)) {
+  OSP_CHECK(now_function_);
   OSP_CHECK(cast_trust_store_);
   OSP_CHECK(crl_trust_store_);
 }
@@ -57,6 +64,16 @@ void SenderSocketFactory::set_factory(TlsConnectionFactory* factory) {
   factory_ = factory;
 }
 
+void SenderSocketFactory::set_crl_policy(CRLPolicy policy) {
+  OSP_CHECK(policy != CRLPolicy::kCrlRequiredWithFallback);
+  crl_policy_ = policy;
+}
+
+void SenderSocketFactory::set_connect_timeout(Clock::duration timeout) {
+  OSP_CHECK(timeout >= Clock::duration::zero());
+  connect_timeout_ = timeout;
+}
+
 void SenderSocketFactory::Connect(const IPEndpoint& endpoint,
                                   DeviceMediaPolicy media_policy,
                                   CastSocket::Client* client) {
@@ -64,8 +81,16 @@ void SenderSocketFactory::Connect(const IPEndpoint& endpoint,
   OSP_CHECK(client);
   auto it = FindPendingConnection(endpoint);
   if (it == pending_connections_.end()) {
-    pending_connections_.emplace_back(
-        PendingConnection{endpoint, media_policy, client});
+    std::unique_ptr<Alarm> timeout_alarm;
+    Clock::time_point deadline = Clock::time_point::max();
+    if (connect_timeout_ > Clock::duration::zero()) {
+      timeout_alarm = std::make_unique<Alarm>(now_function_, *task_runner_);
+      deadline = now_function_() + connect_timeout_;
+      timeout_alarm->Schedule(
+          [this, endpoint]() { OnConnectTimeout(endpoint); }, deadline);
+    }
+    pending_connections_.emplace_back(PendingConnection{
+        endpoint, media_policy, client, std::move(timeout_alarm), deadline});
     factory_->Connect(endpoint, TlsConnectOptions{true});
   }
 }
@@ -85,12 +110,16 @@ void SenderSocketFactory::OnConnected(
   const IPEndpoint& endpoint = connection->GetRemoteEndpoint();
   auto it = FindPendingConnection(endpoint);
   if (it == pending_connections_.end()) {
-    OSP_DLOG_ERROR << "TLS connection succeeded for unknown endpoint: "
-                   << endpoint;
+    if (!ConsumeTimedOutConnection(endpoint)) {
+      OSP_DLOG_ERROR << "TLS connection succeeded for unknown endpoint: "
+                     << endpoint;
+    }
     return;
   }
   DeviceMediaPolicy media_policy = it->media_policy;
   CastSocket::Client* client = it->client;
+  std::unique_ptr<Alarm> timeout_alarm = std::move(it->timeout_alarm);
+  const Clock::time_point deadline = it->deadline;
   pending_connections_.erase(it);
 
   ErrorOr<std::unique_ptr<ParsedCertificate>> peer_cert =
@@ -102,10 +131,15 @@ void SenderSocketFactory::OnConnected(
 
   auto socket = TaskRunnerDeleter::MakeUnique<CastSocket>(
       *task_runner_, std::move(connection), this);
+  const int socket_id = socket->socket_id();
+  if (timeout_alarm) {
+    timeout_alarm->Schedule([this, socket_id]() { OnAuthTimeout(socket_id); },
+                            deadline);
+  }
   pending_auth_.emplace_back(
       new PendingAuth{endpoint, media_policy, std::move(socket), client,
                       std::make_unique<AuthContext>(AuthContext::Create()),
-                      std::move(peer_cert.value())});
+                      std::move(peer_cert.value()), std::move(timeout_alarm)});
   PendingAuth& pending = *pending_auth_.back();
 
   CastMessage auth_challenge =
@@ -119,6 +153,9 @@ void SenderSocketFactory::OnConnected(
 
 void SenderSocketFactory::OnConnectionFailed(TlsConnectionFactory* factory,
                                              const IPEndpoint& remote_address) {
+  if (ConsumeTimedOutConnection(remote_address)) {
+    return;
+  }
   auto it = FindPendingConnection(remote_address);
   if (it == pending_connections_.end()) {
     return;
@@ -129,6 +166,7 @@ void SenderSocketFactory::OnConnectionFailed(TlsConnectionFactory* factory,
 
 void SenderSocketFactory::OnError(TlsConnectionFactory* factory,
                                   const Error& error) {
+  timed_out_connections_.clear();
   std::vector<PendingConnection> connections;
   pending_connections_.swap(connections);
   for (const PendingConnection& pending : connections) {
@@ -142,6 +180,54 @@ SenderSocketFactory::FindPendingConnection(const IPEndpoint& endpoint) {
                       [&endpoint](const PendingConnection& pending) {
                         return pending.endpoint == endpoint;
                       });
+}
+
+bool SenderSocketFactory::ConsumeTimedOutConnection(
+    const IPEndpoint& endpoint) {
+  auto it = timed_out_connections_.find(endpoint);
+  if (it == timed_out_connections_.end()) {
+    return false;
+  }
+  if (--it->second == 0) {
+    timed_out_connections_.erase(it);
+  }
+  return true;
+}
+
+void SenderSocketFactory::OnConnectTimeout(const IPEndpoint& endpoint) {
+  OSP_CHECK(task_runner_->IsRunningOnTaskRunner());
+  auto it = FindPendingConnection(endpoint);
+  if (it == pending_connections_.end()) {
+    return;
+  }
+  pending_connections_.erase(it);
+  auto timed_out_it = timed_out_connections_.find(endpoint);
+  if (timed_out_it != timed_out_connections_.end()) {
+    ++timed_out_it->second;
+  } else {
+    timed_out_connections_.emplace_back(endpoint, 1);
+  }
+  client_->OnError(this, endpoint, Error::Code::kCastV2ConnectTimeout);
+}
+
+void SenderSocketFactory::OnAuthTimeout(int socket_id) {
+  OSP_CHECK(task_runner_->IsRunningOnTaskRunner());
+  auto it = std::find_if(pending_auth_.begin(), pending_auth_.end(),
+                         [socket_id](const std::unique_ptr<PendingAuth>& auth) {
+                           return auth->socket->socket_id() == socket_id;
+                         });
+  if (it == pending_auth_.end()) {
+    return;
+  }
+  std::unique_ptr<PendingAuth> pending = std::move(*it);
+  pending_auth_.erase(it);
+  const IPEndpoint endpoint = pending->endpoint;
+  // Release from TaskRunnerDeleter so CastSocket (and its TlsConnection) is
+  // destroyed synchronously before client_->OnError(), which may destroy
+  // `this`.
+  std::unique_ptr<CastSocket>(pending->socket.release()).reset();
+  pending.reset();
+  client_->OnError(this, endpoint, Error::Code::kCastV2ConnectTimeout);
 }
 
 void SenderSocketFactory::OnError(CastSocket* socket, const Error& error) {
@@ -180,7 +266,8 @@ void SenderSocketFactory::OnMessage(CastSocket* socket, CastMessage message) {
 
   ErrorOr<CastDeviceCertPolicy> policy_or_error = AuthenticateChallengeReply(
       message, *pending->peer_cert, *pending->auth_context,
-      cast_trust_store_.get(), crl_trust_store_.get());
+      cast_trust_store_.get(), crl_trust_store_.get(),
+      /*auth_flags=*/nullptr, crl_policy_);
   if (policy_or_error.is_error()) {
     OSP_DLOG_WARN << "Authentication failed for " << pending->endpoint
                   << " with error: " << policy_or_error.error();

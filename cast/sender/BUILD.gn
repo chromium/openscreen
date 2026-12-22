@@ -98,6 +98,7 @@ openscreen_source_set("unittests") {
     "cast_platform_client_unittest.cc",
     "channel/cast_auth_util_unittest.cc",
     "channel/message_util_unittest.cc",
+    "channel/sender_socket_factory_unittest.cc",
   ]
 
   deps = [

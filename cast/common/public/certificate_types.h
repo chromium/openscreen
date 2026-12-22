@@ -19,6 +19,20 @@ struct DateTime {
   uint8_t second;
 };
 
+enum class CRLPolicy {
+  // Revocation is only checked if a CRL is provided.
+  kCrlOptional,
+
+  // Revocation is always checked. A missing CRL results in failure.
+  kCrlRequired,
+
+  // Revocation is always checked. Any provided `fallback_crl` is checked
+  // alongside a device `crl` so a stale device CRL cannot shadow a revoking
+  // fallback CRL. If no device CRL is provided, revocation is checked via
+  // `fallback_crl`; missing both returns Error::Code::kFallbackCrlInvalid.
+  kCrlRequiredWithFallback,
+};
+
 }  // namespace openscreen::cast
 
 #endif  // CAST_COMMON_PUBLIC_CERTIFICATE_TYPES_H_
