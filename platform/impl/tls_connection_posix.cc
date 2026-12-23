@@ -14,6 +14,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -29,7 +30,6 @@
 
 namespace openscreen {
 
-// TODO(jophba): implement write blocking/unblocking
 TlsConnectionPosix::TlsConnectionPosix(IPEndpoint local_address,
                                        TaskRunner& task_runner)
     : task_runner_(task_runner),
@@ -41,8 +41,11 @@ TlsConnectionPosix::TlsConnectionPosix(IPAddress::Version version,
       socket_(std::make_unique<StreamSocketPosix>(version)) {}
 
 TlsConnectionPosix::TlsConnectionPosix(std::unique_ptr<StreamSocket> socket,
-                                       TaskRunner& task_runner)
-    : task_runner_(task_runner), socket_(std::move(socket)) {}
+                                       TaskRunner& task_runner,
+                                       bssl::UniquePtr<SSL> ssl)
+    : task_runner_(task_runner),
+      socket_(std::move(socket)),
+      ssl_(std::move(ssl)) {}
 
 TlsConnectionPosix::~TlsConnectionPosix() {
   if (platform_client_) {
@@ -92,7 +95,19 @@ void TlsConnectionPosix::SetClient(Client* client) {
 
 bool TlsConnectionPosix::Send(ByteView data) {
   OSP_CHECK(task_runner_->IsRunningOnTaskRunner());
-  return buffer_.Push(data);
+  if (buffer_.Push(data)) {
+    return true;
+  }
+  // Mark blocked before retrying Push() so SendAvailableBytes() on the
+  // networking thread cannot consume buffer space without seeing
+  // `write_blocked_` set.
+  write_blocked_.store(true, std::memory_order_relaxed);
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  if (buffer_.Push(data)) {
+    write_blocked_.store(false, std::memory_order_relaxed);
+    return true;
+  }
+  return false;
 }
 
 IPEndpoint TlsConnectionPosix::GetRemoteEndpoint() const {
@@ -134,6 +149,16 @@ void TlsConnectionPosix::SendAvailableBytes() {
     }
   } else {
     buffer_.Consume(static_cast<size_t>(result));
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (write_blocked_.exchange(false, std::memory_order_relaxed)) {
+      task_runner_->PostTask([weak_this = weak_factory_.GetWeakPtr()]() {
+        if (auto* self = weak_this.get()) {
+          if (auto* client = self->client_.get()) {
+            client->OnWriteReady(self);
+          }
+        }
+      });
+    }
   }
 }
 

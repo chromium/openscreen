@@ -6,6 +6,8 @@
 #define CAST_COMMON_PUBLIC_CAST_SOCKET_H_
 
 #include <array>
+#include <cstddef>
+#include <deque>
 #include <memory>
 #include <vector>
 
@@ -37,10 +39,19 @@ class CastSocket : public Connection::Client {
   CastSocket(std::unique_ptr<Connection> connection, Client* client);
   ~CastSocket();
 
+  // Maximum serialized bytes buffered in the outbound write queue before
+  // Send() returns Error::Code::kAgain.
+  static constexpr size_t kMaxQueuedWriteBytes = 1 << 20;  // 1 MiB.
+
   // Sends `message` immediately unless the underlying TLS connection is
-  // write-blocked, in which case `message` will be queued.  An error will be
-  // returned if `message` cannot be serialized for any reason, even while
-  // write-blocked.
+  // write-blocked, in which case `message` will be queued until OnWriteReady()
+  // fires. Returns Error::Code::kAgain if queuing `message` would exceed
+  // kMaxQueuedWriteBytes. An error will be returned if `message` cannot be
+  // serialized for any reason, even while write-blocked.
+  //
+  // Relies on the underlying Connection upholding the Connection::Send()
+  // contract to invoke OnWriteReady() after returning false on transient
+  // backpressure.
   //
   // NOTE: Send() does not validate that `message` is well-formed or
   // semantically correct according to the Cast protocol.  Callers should use
@@ -60,6 +71,7 @@ class CastSocket : public Connection::Client {
   // Connection::Client overrides.
   void OnError(Connection* connection, const Error& error) override;
   void OnRead(Connection* connection, std::vector<uint8_t> block) override;
+  void OnWriteReady(Connection* connection) override;
 
   WeakPtr<CastSocket> GetWeakPtr() const { return weak_factory_.GetWeakPtr(); }
 
@@ -69,6 +81,8 @@ class CastSocket : public Connection::Client {
     kError = false,
   };
 
+  void FlushWriteQueue();
+
   static int g_next_socket_id_;
 
   const std::unique_ptr<Connection> connection_;
@@ -76,6 +90,8 @@ class CastSocket : public Connection::Client {
   const int socket_id_;
   bool audio_only_ = false;
   std::vector<uint8_t> read_buffer_;
+  std::deque<std::vector<uint8_t>> write_queue_;
+  size_t queued_write_bytes_ = 0;
   State state_ = State::kOpen;
 
   WeakPtrFactory<CastSocket> weak_factory_{this};

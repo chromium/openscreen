@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -60,7 +61,14 @@ TEST_F(CastSocketTest, SendMessage) {
   ASSERT_TRUE(socket().Send(message_).ok());
 }
 
-TEST_F(CastSocketTest, SendMessageEventuallyBlocks) {
+TEST_F(CastSocketTest, SendMessageQueuesWhenWriteBlockedAndDrainsInFifoOrder) {
+  CastMessage second_message = message_;
+  second_message.set_payload_utf8("second-payload");
+  ErrorOr<std::vector<uint8_t>> second_serial =
+      message_serialization::Serialize(second_message);
+  ASSERT_TRUE(second_serial);
+
+  // First three messages send immediately.
   EXPECT_CALL(connection(), Send(_))
       .Times(3)
       .WillRepeatedly([this](ByteView data) {
@@ -73,8 +81,117 @@ TEST_F(CastSocketTest, SendMessageEventuallyBlocks) {
   ASSERT_TRUE(socket().Send(message_).ok());
   ASSERT_TRUE(socket().Send(message_).ok());
 
-  EXPECT_CALL(connection(), Send(_)).WillOnce(Return(false));
-  ASSERT_EQ(socket().Send(message_).code(), Error::Code::kAgain);
+  // Next send blocks and gets queued; a subsequent message is queued behind it
+  // without attempting to bypass FIFO order on the connection.
+  EXPECT_CALL(connection(), Send(_))
+      .WillOnce(Return(false))
+      .RetiresOnSaturation();
+  ASSERT_TRUE(socket().Send(message_).ok());
+  ASSERT_TRUE(socket().Send(second_message).ok());
+
+  // First OnWriteReady() drains the first queued frame, then blocks on the
+  // second.
+  {
+    ::testing::InSequence seq;
+    EXPECT_CALL(connection(), Send(_)).WillOnce([this](ByteView data) {
+      EXPECT_EQ(frame_serial_, std::vector<uint8_t>(data.begin(), data.end()));
+      return true;
+    });
+    EXPECT_CALL(connection(), Send(_))
+        .WillOnce([&second_serial](ByteView data) {
+          EXPECT_EQ(second_serial.value(),
+                    std::vector<uint8_t>(data.begin(), data.end()));
+          return false;
+        });
+  }
+  connection().OnWriteReady();
+
+  // Second OnWriteReady() drains the remaining frame.
+  EXPECT_CALL(connection(), Send(_)).WillOnce([&second_serial](ByteView data) {
+    EXPECT_EQ(second_serial.value(),
+              std::vector<uint8_t>(data.begin(), data.end()));
+    return true;
+  });
+  connection().OnWriteReady();
+}
+
+TEST_F(CastSocketTest, SendMessageReturnsAgainWhenWriteQueueFull) {
+  CastMessage large_message = message_;
+  large_message.set_payload_utf8(std::string(60000, 'a'));
+  ErrorOr<std::vector<uint8_t>> large_serial =
+      message_serialization::Serialize(large_message);
+  ASSERT_TRUE(large_serial);
+  const size_t frame_size = large_serial.value().size();
+  const size_t max_frames = CastSocket::kMaxQueuedWriteBytes / frame_size;
+  ASSERT_GT(max_frames, 1u);
+
+  // First Send() blocks and queues; subsequent Send() calls queue until the
+  // byte cap is reached without re-invoking connection().Send().
+  EXPECT_CALL(connection(), Send(_))
+      .WillOnce(Return(false))
+      .RetiresOnSaturation();
+  for (size_t i = 0; i < max_frames; ++i) {
+    ASSERT_TRUE(socket().Send(large_message).ok()) << "frame " << i;
+  }
+
+  // Exceeding kMaxQueuedWriteBytes returns kAgain without dropping queued data.
+  EXPECT_EQ(socket().Send(large_message).code(), Error::Code::kAgain);
+
+  // Draining frees capacity so subsequent sends can queue up to
+  // kMaxQueuedWriteBytes again.
+  EXPECT_CALL(connection(), Send(_))
+      .Times(max_frames)
+      .WillRepeatedly(Return(true))
+      .RetiresOnSaturation();
+  connection().OnWriteReady();
+
+  EXPECT_CALL(connection(), Send(_))
+      .WillOnce(Return(false))
+      .RetiresOnSaturation();
+  for (size_t i = 0; i < max_frames; ++i) {
+    ASSERT_TRUE(socket().Send(large_message).ok()) << "re-queued frame " << i;
+  }
+  EXPECT_EQ(socket().Send(large_message).code(), Error::Code::kAgain);
+}
+
+TEST_F(CastSocketTest, SendMessageClearsWriteQueueOnError) {
+  EXPECT_CALL(connection(), Send(_))
+      .WillOnce(Return(false))
+      .RetiresOnSaturation();
+  ASSERT_TRUE(socket().Send(message_).ok());
+
+  EXPECT_CALL(mock_client(), OnError(&socket(), _)).Times(1);
+  connection().OnError(Error::Code::kSocketClosedFailure);
+
+  // OnWriteReady() after a terminal error must not transmit dropped frames.
+  EXPECT_CALL(connection(), Send(_)).Times(0);
+  connection().OnWriteReady();
+  EXPECT_EQ(socket().Send(message_).code(), Error::Code::kSocketClosedFailure);
+}
+
+TEST_F(CastSocketTest, SendMessageDoesNotQueueAfterSynchronousFatalError) {
+  EXPECT_CALL(mock_client(), OnError(&socket(), _)).Times(1);
+  EXPECT_CALL(connection(), Send(_)).WillOnce([this](ByteView) {
+    connection().OnError(Error::Code::kSocketSendFailure);
+    return false;
+  });
+
+  EXPECT_EQ(socket().Send(message_).code(), Error::Code::kSocketClosedFailure);
+
+  EXPECT_CALL(connection(), Send(_)).Times(0);
+  connection().OnWriteReady();
+}
+
+TEST_F(CastSocketTest, SendMessageReportsSerializationErrorWhileWriteBlocked) {
+  EXPECT_CALL(connection(), Send(_))
+      .WillOnce(Return(false))
+      .RetiresOnSaturation();
+  ASSERT_TRUE(socket().Send(message_).ok());
+
+  // Oversized payload fails serialization immediately even while write-blocked.
+  CastMessage invalid_message = message_;
+  invalid_message.set_payload_utf8(std::string(70000, 'z'));
+  EXPECT_FALSE(socket().Send(invalid_message).ok());
 }
 
 TEST_F(CastSocketTest, ReadCompleteMessage) {

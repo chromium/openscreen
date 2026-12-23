@@ -27,6 +27,11 @@ class Connection {
     // Called when a `block` arrives on `connection`.
     virtual void OnRead(Connection* connection, std::vector<uint8_t> block) = 0;
 
+    // Called when `connection` can accept more outbound bytes after a previous
+    // Send() returned false due to transient backpressure. Default no-op for
+    // clients that do not queue outbound writes.
+    virtual void OnWriteReady(Connection* connection) {}
+
    protected:
     virtual ~Client() = default;
   };
@@ -40,6 +45,10 @@ class Connection {
   virtual void SetClient(Client* client) = 0;
 
   // Sends a message. Returns true iff the message will be sent.
+  //
+  // If Send() returns false due to transient backpressure (without invoking
+  // Client::OnError()), the implementation MUST invoke Client::OnWriteReady()
+  // once outbound buffer space becomes available again.
   [[nodiscard]] virtual bool Send(ByteView data) = 0;
 
   // Get the connected remote address.

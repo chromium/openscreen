@@ -5,6 +5,7 @@
 #include "cast/common/public/cast_socket.h"
 
 #include <ostream>
+#include <utility>
 
 #include "cast/common/channel/message_framer.h"
 #include "cast/common/channel/message_util.h"
@@ -37,15 +38,29 @@ Error CastSocket::Send(const CastMessage& message) {
     return Error::Code::kSocketClosedFailure;
   }
 
-  const ErrorOr<std::vector<uint8_t>> out =
-      message_serialization::Serialize(message);
+  ErrorOr<std::vector<uint8_t>> out = message_serialization::Serialize(message);
   if (!out) {
     return out.error();
   }
 
-  if (!connection_->Send(out.value())) {
+  std::vector<uint8_t> serialized = std::move(out.value());
+  if (write_queue_.empty()) {
+    const WeakPtr<CastSocket> self = GetWeakPtr();
+    if (connection_->Send(serialized)) {
+      return Error::Code::kNone;
+    }
+    // Connection::Send() may synchronously invoke OnError() on fatal errors
+    // (and the client may even destroy `this`).
+    if (!self || state_ == State::kError) {
+      return Error::Code::kSocketClosedFailure;
+    }
+  }
+
+  if (serialized.size() > kMaxQueuedWriteBytes - queued_write_bytes_) {
     return Error::Code::kAgain;
   }
+  queued_write_bytes_ += serialized.size();
+  write_queue_.push_back(std::move(serialized));
   return Error::Code::kNone;
 }
 
@@ -64,7 +79,28 @@ std::array<uint8_t, 2> CastSocket::GetSanitizedIpAddress() {
 
 void CastSocket::OnError(Connection* connection, const Error& error) {
   state_ = State::kError;
+  write_queue_.clear();
+  queued_write_bytes_ = 0;
   client_->OnError(this, error);
+}
+
+void CastSocket::OnWriteReady(Connection* connection) {
+  FlushWriteQueue();
+}
+
+void CastSocket::FlushWriteQueue() {
+  const WeakPtr<CastSocket> self = GetWeakPtr();
+  while (state_ == State::kOpen && !write_queue_.empty()) {
+    const std::vector<uint8_t>& next = write_queue_.front();
+    if (!connection_->Send(next)) {
+      return;
+    }
+    if (!self || state_ != State::kOpen) {
+      return;
+    }
+    queued_write_bytes_ -= next.size();
+    write_queue_.pop_front();
+  }
 }
 
 void CastSocket::OnRead(Connection* connection, std::vector<uint8_t> block) {
@@ -85,6 +121,8 @@ void CastSocket::OnRead(Connection* connection, std::vector<uint8_t> block) {
       OSP_DLOG_ERROR << __func__ << ": failed to deserialize a message. "
                      << message_or_error.error();
       read_buffer_.clear();
+      write_queue_.clear();
+      queued_write_bytes_ = 0;
       state_ = State::kError;
       client_->OnError(this, message_or_error.error());
       return;

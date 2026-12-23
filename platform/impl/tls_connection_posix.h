@@ -7,6 +7,7 @@
 
 #include <openssl/ssl.h>
 
+#include <atomic>
 #include <memory>
 
 #include "platform/api/tls_connection.h"
@@ -65,7 +66,8 @@ class TlsConnectionPosix : public TlsConnection {
   TlsConnectionPosix(IPEndpoint local_address, TaskRunner& task_runner);
   TlsConnectionPosix(IPAddress::Version version, TaskRunner& task_runner);
   TlsConnectionPosix(std::unique_ptr<StreamSocket> socket,
-                     TaskRunner& task_runner);
+                     TaskRunner& task_runner,
+                     bssl::UniquePtr<SSL> ssl = nullptr);
 
  private:
   // Called on any thread, to post a task to notify the Client that an `error`
@@ -83,6 +85,7 @@ class TlsConnectionPosix : public TlsConnection {
   TlsWriteBuffer buffer_;
 
   bool is_write_blocked_by_read_ = false;
+  std::atomic<bool> write_blocked_{false};
 
   WeakPtrFactory<TlsConnectionPosix> weak_factory_{this};
 };

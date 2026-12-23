@@ -40,6 +40,11 @@ class MockTlsConnection : public TlsConnection {
       client_->OnRead(this, std::move(block));
     }
   }
+  void OnWriteReady() {
+    if (client_) {
+      client_->OnWriteReady(this);
+    }
+  }
 
  private:
   raw_ptr<Client> client_;
