@@ -183,11 +183,11 @@ openscreen_source_set("test_helpers") {
     "certificate/testing/test_helpers.h",
     "channel/testing/fake_cast_socket.h",
     "channel/testing/fake_virtual_connection_policy.h",
+    "channel/testing/mock_cast_message_handler.h",
     "channel/testing/mock_socket_error_handler.h",
   ]
   sources = [
     "certificate/testing/test_helpers.cc",
-    "channel/testing/mock_cast_message_handler.h",
     "public/testing/discovery_utils.cc",
     "public/testing/discovery_utils.h",
   ]

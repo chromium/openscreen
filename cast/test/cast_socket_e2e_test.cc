@@ -7,11 +7,18 @@
 
 #include <atomic>
 #include <chrono>
+#include <future>
+#include <memory>
 #include <optional>
+#include <string>
+#include <utility>
 
 #include "cast/common/certificate/testing/test_helpers.h"
 #include "cast/common/channel/connection_namespace_handler.h"
 #include "cast/common/channel/message_util.h"
+#include "cast/common/channel/testing/fake_virtual_connection_policy.h"
+#include "cast/common/channel/testing/mock_cast_message_handler.h"
+#include "cast/common/channel/virtual_connection.h"
 #include "cast/common/channel/virtual_connection_router.h"
 #include "cast/common/public/cast_socket.h"
 #include "cast/common/public/trust_store.h"
@@ -42,6 +49,20 @@ using ::testing::_;
 using ::testing::StrictMock;
 
 constexpr char kLogDecorator[] = "--- ";
+
+class ConfigurableVirtualConnectionPolicy final
+    : public ConnectionNamespaceHandler::VirtualConnectionPolicy {
+ public:
+  void set_allow_connections(bool allow) { allow_connections_.store(allow); }
+
+  bool IsConnectionAllowed(
+      const VirtualConnection& virtual_conn) const override {
+    return allow_connections_.load();
+  }
+
+ private:
+  std::atomic<bool> allow_connections_{true};
+};
 
 }  // namespace
 
@@ -146,6 +167,9 @@ class CastSocketE2ETest : public ::testing::Test {
 
     sender_router_ =
         TaskRunnerDeleter::MakeUnique<VirtualConnectionRouter>(*task_runner_);
+    sender_connection_handler_ =
+        TaskRunnerDeleter::MakeUnique<ConnectionNamespaceHandler>(
+            *task_runner_, *sender_router_, sender_vc_policy_);
     sender_client_ =
         std::make_unique<StrictMock<SenderSocketsClient>>(*sender_router_);
     sender_factory_ = TaskRunnerDeleter::MakeUnique<SenderSocketFactory>(
@@ -162,6 +186,9 @@ class CastSocketE2ETest : public ::testing::Test {
         *task_runner_, *credentials_.provider);
     receiver_router_ =
         TaskRunnerDeleter::MakeUnique<VirtualConnectionRouter>(*task_runner_);
+    receiver_connection_handler_ =
+        TaskRunnerDeleter::MakeUnique<ConnectionNamespaceHandler>(
+            *task_runner_, *receiver_router_, receiver_vc_policy_);
     receiver_router_->AddHandlerForLocalId(kPlatformReceiverId,
                                            auth_handler_.get());
     receiver_client_ = std::make_unique<StrictMock<ReceiverSocketsClient>>(
@@ -176,6 +203,8 @@ class CastSocketE2ETest : public ::testing::Test {
 
   void TearDown() override {
     OSP_LOG_INFO << "Shutting down";
+    sender_connection_handler_.reset();
+    receiver_connection_handler_.reset();
     sender_router_.reset();
     receiver_router_.reset();
     receiver_tls_factory_.reset();
@@ -246,27 +275,53 @@ class CastSocketE2ETest : public ::testing::Test {
           EXPECT_EQ(error.code(), Error::Code::kSocketClosedFailure);
         });
     int32_t id = client->socket()->socket_id();
-    std::atomic_bool did_run{false};
-    task_runner_->PostTask([id, router, &did_run]() {
-      router->CloseSocket(id);
-      did_run = true;
-    });
+    RunOnTaskRunner(*task_runner_, [id, router]() { router->CloseSocket(id); });
     OSP_LOG_INFO << "Waiting for socket to close";
-    WaitForCondition([&did_run]() { return did_run.load(); });
+    WaitForCondition([this]() {
+      return !sender_client_->socket() && !receiver_client_->socket();
+    });
     EXPECT_FALSE(sender_client_->socket());
     EXPECT_FALSE(receiver_client_->socket());
+  }
+
+  bool OpenVirtualConnection(const std::string& sender_id,
+                             const std::string& receiver_id) {
+    auto promise = std::make_shared<std::promise<bool>>();
+    std::future<bool> future = promise->get_future();
+    task_runner_->PostTask([this, sender_id, receiver_id, promise]() {
+      CastSocket* socket = sender_client_->socket();
+      if (!socket) {
+        promise->set_value(false);
+        return;
+      }
+      sender_router_->OpenRemoteConnection(
+          VirtualConnection{sender_id, receiver_id, socket->socket_id()},
+          [promise](bool success) { promise->set_value(success); });
+    });
+    if (future.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+      ADD_FAILURE() << "Timed out waiting for OpenRemoteConnection("
+                    << sender_id << ", " << receiver_id << ")";
+      return false;
+    }
+    return future.get();
   }
 
   raw_ptr<TaskRunner> task_runner_;
 
   // NOTE: Sender components.
+  FakeVirtualConnectionPolicy sender_vc_policy_;
   std::unique_ptr<VirtualConnectionRouter, TaskRunnerDeleter> sender_router_;
+  std::unique_ptr<ConnectionNamespaceHandler, TaskRunnerDeleter>
+      sender_connection_handler_;
   std::unique_ptr<StrictMock<SenderSocketsClient>> sender_client_;
   std::unique_ptr<SenderSocketFactory, TaskRunnerDeleter> sender_factory_;
   std::unique_ptr<TlsConnectionFactory, TaskRunnerDeleter> sender_tls_factory_;
 
   // NOTE: Receiver components.
+  ConfigurableVirtualConnectionPolicy receiver_vc_policy_;
   std::unique_ptr<VirtualConnectionRouter, TaskRunnerDeleter> receiver_router_;
+  std::unique_ptr<ConnectionNamespaceHandler, TaskRunnerDeleter>
+      receiver_connection_handler_;
   GeneratedCredentials credentials_;
   std::unique_ptr<DeviceAuthNamespaceHandler, TaskRunnerDeleter> auth_handler_;
   std::unique_ptr<StrictMock<ReceiverSocketsClient>> receiver_client_;
@@ -306,6 +361,161 @@ TEST_F(CastSocketE2ETest, ReceiverClose) {
 
   CloseSocketsFromOneEnd(receiver_router_.get(), receiver_client_.get(),
                          sender_client_.get());
+}
+
+TEST_F(CastSocketE2ETest, VirtualConnection) {
+  ConnectSocketsV4();
+  ASSERT_TRUE(receiver_client_->socket());
+
+  constexpr char kSenderId[] = "sender-app-1";
+  constexpr char kReceiverId[] = "receiver-app-1";
+  constexpr char kTestNamespace[] = "urn:x-cast:com.example.e2e";
+
+  MockCastMessageHandler sender_handler;
+  MockCastMessageHandler receiver_handler;
+  RunOnTaskRunner(*task_runner_, [this, &sender_handler, &receiver_handler,
+                                  kSenderId, kReceiverId]() {
+    sender_router_->AddHandlerForLocalId(kSenderId, &sender_handler);
+    receiver_router_->AddHandlerForLocalId(kReceiverId, &receiver_handler);
+  });
+
+  ASSERT_TRUE(OpenVirtualConnection(kSenderId, kReceiverId));
+
+  std::atomic_bool receiver_got_message{false};
+  EXPECT_CALL(receiver_handler, OnMessage(receiver_router_.get(), _, _))
+      .WillOnce([&receiver_got_message, kSenderId, kReceiverId, kTestNamespace](
+                    VirtualConnectionRouter*, CastSocket*,
+                    proto::CastMessage message) {
+        EXPECT_EQ(message.source_id(), kSenderId);
+        EXPECT_EQ(message.destination_id(), kReceiverId);
+        EXPECT_EQ(message.namespace_(), kTestNamespace);
+        EXPECT_EQ(message.payload_utf8(), "hello receiver");
+        receiver_got_message.store(true);
+      });
+
+  const int sender_socket_id = sender_client_->socket()->socket_id();
+  Error send_err = RunOnTaskRunner(
+      *task_runner_,
+      [this, sender_socket_id, kSenderId, kReceiverId, kTestNamespace]() {
+        return sender_router_->Send(
+            VirtualConnection{kSenderId, kReceiverId, sender_socket_id},
+            MakeSimpleUTF8Message(kTestNamespace, "hello receiver"));
+      });
+  ASSERT_TRUE(send_err.ok()) << send_err;
+  WaitForCondition(
+      [&receiver_got_message]() { return receiver_got_message.load(); });
+
+  std::atomic_bool sender_got_reply{false};
+  EXPECT_CALL(sender_handler, OnMessage(sender_router_.get(), _, _))
+      .WillOnce([&sender_got_reply, kSenderId, kReceiverId, kTestNamespace](
+                    VirtualConnectionRouter*, CastSocket*,
+                    proto::CastMessage message) {
+        EXPECT_EQ(message.source_id(), kReceiverId);
+        EXPECT_EQ(message.destination_id(), kSenderId);
+        EXPECT_EQ(message.namespace_(), kTestNamespace);
+        EXPECT_EQ(message.payload_utf8(), "hello sender");
+        sender_got_reply.store(true);
+      });
+
+  const int receiver_socket_id = receiver_client_->socket()->socket_id();
+  Error reply_err = RunOnTaskRunner(
+      *task_runner_,
+      [this, receiver_socket_id, kSenderId, kReceiverId, kTestNamespace]() {
+        return receiver_router_->Send(
+            VirtualConnection{kReceiverId, kSenderId, receiver_socket_id},
+            MakeSimpleUTF8Message(kTestNamespace, "hello sender"));
+      });
+  ASSERT_TRUE(reply_err.ok()) << reply_err;
+  WaitForCondition([&sender_got_reply]() { return sender_got_reply.load(); });
+
+  RunOnTaskRunner(*task_runner_, [this, kSenderId, kReceiverId]() {
+    sender_router_->RemoveHandlerForLocalId(kSenderId);
+    receiver_router_->RemoveHandlerForLocalId(kReceiverId);
+  });
+}
+
+TEST_F(CastSocketE2ETest, VirtualConnectionRejectedByPolicy) {
+  ConnectSocketsV4();
+  ASSERT_TRUE(receiver_client_->socket());
+
+  constexpr char kSenderId[] = "sender-rejected";
+  constexpr char kReceiverId[] = "receiver-rejected";
+
+  const int sender_socket_id = RunOnTaskRunner(*task_runner_, [this]() {
+    return sender_client_->socket()->socket_id();
+  });
+  const int receiver_socket_id = RunOnTaskRunner(*task_runner_, [this]() {
+    return receiver_client_->socket()->socket_id();
+  });
+
+  // When receiver policy rejects a virtual connection, the receiver replies
+  // with CLOSE and OpenRemoteConnection fails cleanly on both routers.
+  receiver_vc_policy_.set_allow_connections(false);
+  EXPECT_FALSE(OpenVirtualConnection(kSenderId, kReceiverId));
+  EXPECT_FALSE(RunOnTaskRunner(
+      *task_runner_, [this, sender_socket_id, kSenderId, kReceiverId]() {
+        return sender_router_
+            ->GetConnectionData(
+                VirtualConnection{kSenderId, kReceiverId, sender_socket_id})
+            .has_value();
+      }));
+  EXPECT_FALSE(RunOnTaskRunner(
+      *task_runner_, [this, receiver_socket_id, kSenderId, kReceiverId]() {
+        return receiver_router_
+            ->GetConnectionData(
+                VirtualConnection{kReceiverId, kSenderId, receiver_socket_id})
+            .has_value();
+      }));
+}
+
+TEST_F(CastSocketE2ETest, CloseShutsDownVirtualConnections) {
+  ConnectSocketsV4();
+  ASSERT_TRUE(receiver_client_->socket());
+
+  constexpr char kSender1[] = "sender-close-1";
+  constexpr char kReceiver1[] = "receiver-close-1";
+  constexpr char kSender2[] = "sender-close-2";
+  constexpr char kReceiver2[] = "receiver-close-2";
+
+  const int sender_socket_id = RunOnTaskRunner(*task_runner_, [this]() {
+    return sender_client_->socket()->socket_id();
+  });
+  const int receiver_socket_id = RunOnTaskRunner(*task_runner_, [this]() {
+    return receiver_client_->socket()->socket_id();
+  });
+
+  ASSERT_TRUE(OpenVirtualConnection(kSender1, kReceiver1));
+  ASSERT_TRUE(OpenVirtualConnection(kSender2, kReceiver2));
+
+  ASSERT_TRUE(RunOnTaskRunner(
+      *task_runner_, [this, sender_socket_id, receiver_socket_id, kSender1,
+                      kReceiver1, kSender2, kReceiver2]() {
+        return sender_router_->GetConnectionData(
+                   VirtualConnection{kSender1, kReceiver1, sender_socket_id}) &&
+               sender_router_->GetConnectionData(
+                   VirtualConnection{kSender2, kReceiver2, sender_socket_id}) &&
+               receiver_router_->GetConnectionData(VirtualConnection{
+                   kReceiver1, kSender1, receiver_socket_id}) &&
+               receiver_router_->GetConnectionData(
+                   VirtualConnection{kReceiver2, kSender2, receiver_socket_id});
+      }));
+
+  CloseSocketsFromOneEnd(sender_router_.get(), sender_client_.get(),
+                         receiver_client_.get());
+
+  // Closing the socket must tear down all virtual connections on both routers.
+  EXPECT_TRUE(RunOnTaskRunner(
+      *task_runner_, [this, sender_socket_id, receiver_socket_id, kSender1,
+                      kReceiver1, kSender2, kReceiver2]() {
+        return !sender_router_->GetConnectionData(
+                   VirtualConnection{kSender1, kReceiver1, sender_socket_id}) &&
+               !sender_router_->GetConnectionData(
+                   VirtualConnection{kSender2, kReceiver2, sender_socket_id}) &&
+               !receiver_router_->GetConnectionData(VirtualConnection{
+                   kReceiver1, kSender1, receiver_socket_id}) &&
+               !receiver_router_->GetConnectionData(
+                   VirtualConnection{kReceiver2, kSender2, receiver_socket_id});
+      }));
 }
 
 }  // namespace openscreen::cast

@@ -610,4 +610,29 @@ TEST_F(VirtualConnectionRouterTest, ReceiveSingleSegmentChunkedMessage) {
   EXPECT_EQ(received_message.namespace_(), "namespace");
 }
 
+TEST_F(VirtualConnectionRouterTest, SendAndReceiveWithoutVirtualConnection) {
+  constexpr char kLocalId[] = "receiver-absent";
+  constexpr char kPeerId[] = "sender-absent";
+  constexpr char kNamespace[] = "urn:x-cast:com.example.test";
+
+  // Sending without an open virtual connection fails with kNoActiveConnection.
+  Error err = local_router_.Send(
+      VirtualConnection{kLocalId, kPeerId, local_socket_->socket_id()},
+      MakeSimpleUTF8Message(kNamespace, "should not send"));
+  EXPECT_EQ(err.code(), Error::Code::kNoActiveConnection);
+
+  // Inbound application messages for a registered handler without a matching
+  // virtual connection are dropped.
+  MockCastMessageHandler absent_handler;
+  local_router_.AddHandlerForLocalId(kLocalId, &absent_handler);
+  EXPECT_CALL(absent_handler, OnMessage(_, _, _)).Times(0);
+
+  CastMessage stray = MakeSimpleUTF8Message(kNamespace, "stray payload");
+  stray.set_source_id(kPeerId);
+  stray.set_destination_id(kLocalId);
+  EXPECT_TRUE(remote_socket_->Send(stray).ok());
+
+  local_router_.RemoveHandlerForLocalId(kLocalId);
+}
+
 }  // namespace openscreen::cast
