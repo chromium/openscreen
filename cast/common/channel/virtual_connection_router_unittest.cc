@@ -388,6 +388,61 @@ TEST_F(VirtualConnectionRouterTest, BroadcastsFromRemoteSource) {
   ASSERT_TRUE(remote_router_.BroadcastFromLocalPeer("wendy", message).ok());
 }
 
+// Tests that VirtualConnectionRouter::OnMessage() delivers a broadcast message
+// from a remote source only once to a handler registered under several local
+// IDs.
+TEST_F(VirtualConnectionRouterTest,
+       BroadcastsFromRemoteSourceOncePerLocalHandler) {
+  // `alice` is registered under two local IDs; `bob` under one.
+  MockCastMessageHandler alice, bob;
+  local_router_.AddHandlerForLocalId("alice", &alice);
+  local_router_.AddHandlerForLocalId("alice-alias", &alice);
+  local_router_.AddHandlerForLocalId("bob", &bob);
+
+  MockCastMessageHandler wendy;
+  remote_router_.AddHandlerForLocalId("wendy", &wendy);
+  EXPECT_CALL(wendy, OnMessage(_, _, _)).Times(0);
+
+  CastMessage message;
+  message.set_protocol_version(proto::CastMessage_ProtocolVersion_CASTV2_1_0);
+  message.set_namespace_("zrqvn");
+  message.set_payload_type(CastMessage::STRING);
+  message.set_payload_utf8("cnlybnq");
+
+  EXPECT_CALL(alice, OnMessage(&local_router_, local_socket_.get(), _))
+      .Times(1);
+  EXPECT_CALL(bob, OnMessage(&local_router_, local_socket_.get(), _)).Times(1);
+  ASSERT_TRUE(remote_router_.BroadcastFromLocalPeer("wendy", message).ok());
+}
+
+// Tests that VirtualConnectionRouter::OnMessage() does not deliver a broadcast
+// message to a handler that an earlier handler removed while handling the same
+// message.
+TEST_F(VirtualConnectionRouterTest,
+       BroadcastsFromRemoteSourceSkipHandlersRemovedDuringDelivery) {
+  // Handlers are called in the order of their local IDs, so `alice` runs
+  // before `bob`.
+  MockCastMessageHandler alice, bob;
+  local_router_.AddHandlerForLocalId("alice", &alice);
+  local_router_.AddHandlerForLocalId("bob", &bob);
+
+  MockCastMessageHandler wendy;
+  remote_router_.AddHandlerForLocalId("wendy", &wendy);
+
+  CastMessage message;
+  message.set_protocol_version(proto::CastMessage_ProtocolVersion_CASTV2_1_0);
+  message.set_namespace_("zrqvn");
+  message.set_payload_type(CastMessage::STRING);
+  message.set_payload_utf8("cnlybnq");
+
+  EXPECT_CALL(alice, OnMessage(&local_router_, local_socket_.get(), _))
+      .WillOnce([this](VirtualConnectionRouter*, CastSocket*, CastMessage) {
+        local_router_.RemoveHandlerForLocalId("bob");
+      });
+  EXPECT_CALL(bob, OnMessage(_, _, _)).Times(0);
+  ASSERT_TRUE(remote_router_.BroadcastFromLocalPeer("wendy", message).ok());
+}
+
 // Tests that the VirtualConnectionRouter treats kConnectionNamespace messages
 // as a special case. The details of this are described in the implementation of
 // VirtualConnectionRouter::OnMessage().

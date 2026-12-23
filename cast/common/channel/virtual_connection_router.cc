@@ -14,6 +14,7 @@
 #include "cast/common/channel/message_util.h"
 #include "cast/common/channel/proto/cast_channel.pb.h"
 #include "util/osp_logging.h"
+#include "util/std_util.h"
 
 namespace openscreen::cast {
 
@@ -295,8 +296,23 @@ void VirtualConnectionRouter::OnMessage(CastSocket* socket,
 
   const std::string& local_id = reassembled.destination_id();
   if (local_id == kBroadcastId) {
+    // A handler registered under several local IDs gets the message once.
+    std::vector<CastMessageHandler*> handlers;
     for (const auto& entry : endpoints_) {
-      entry.second->OnMessage(this, socket, reassembled);
+      CastMessageHandler* const handler = entry.second.get();
+      if (!Contains(handlers, handler)) {
+        handlers.push_back(handler);
+      }
+    }
+    for (CastMessageHandler* handler : handlers) {
+      // A handler may have been removed by one that ran before it.
+      const bool is_registered =
+          ContainsIf(endpoints_, [handler](const auto& entry) {
+            return entry.second.get() == handler;
+          });
+      if (is_registered) {
+        handler->OnMessage(this, socket, reassembled);
+      }
     }
   } else {
     // Connection namespace messages are weird: The message.source_id() and
