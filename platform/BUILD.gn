@@ -163,17 +163,17 @@ if (!is_ios) {
 
     if (is_posix) {
       public += [
-        "impl/platform_client_posix.h",
+        "impl/platform_client.h",
         "impl/socket_handle_waiter_posix.h",
-        "impl/tls_data_router_posix.h",
+        "impl/tls_data_router.h",
       ]
       sources += [
         "impl/logging_posix.cc",
         "impl/logging_test.h",
-        "impl/platform_client_posix.cc",
+        "impl/platform_client.cc",
         "impl/scoped_pipe.h",
-        "impl/socket_address_posix.cc",
-        "impl/socket_address_posix.h",
+        "impl/socket_address.cc",
+        "impl/socket_address.h",
         "impl/socket_handle_posix.cc",
         "impl/socket_handle_posix.h",
         "impl/socket_handle_waiter_posix.cc",
@@ -181,15 +181,15 @@ if (!is_ios) {
         "impl/stream_socket_posix.h",
         "impl/timeval_posix.cc",
         "impl/timeval_posix.h",
-        "impl/tls_connection_factory_posix.cc",
-        "impl/tls_connection_factory_posix.h",
-        "impl/tls_connection_posix.cc",
-        "impl/tls_connection_posix.h",
-        "impl/tls_data_router_posix.cc",
+        "impl/tls_connection.cc",
+        "impl/tls_connection.h",
+        "impl/tls_connection_factory.cc",
+        "impl/tls_connection_factory.h",
+        "impl/tls_data_router.cc",
         "impl/udp_socket_posix.cc",
         "impl/udp_socket_posix.h",
-        "impl/udp_socket_reader_posix.cc",
-        "impl/udp_socket_reader_posix.h",
+        "impl/udp_socket_reader.cc",
+        "impl/udp_socket_reader.h",
       ]
       if (!build_with_chromium) {
         sources += [
@@ -320,18 +320,18 @@ openscreen_source_set("unittests") {
       deps += [ ":logging" ]
       sources += [
         "impl/logging_unittest.cc",
-        "impl/platform_client_posix_unittest.cc",
+        "impl/platform_client_unittest.cc",
         "impl/quiche_web_transport_unittest.cc",
         "impl/scoped_pipe_unittest.cc",
-        "impl/socket_address_posix_unittest.cc",
+        "impl/socket_address_unittest.cc",
         "impl/socket_handle_waiter_posix_unittest.cc",
         "impl/timeval_posix_unittest.cc",
-        "impl/tls_connection_factory_posix_unittest.cc",
+        "impl/tls_connection_factory_unittest.cc",
         "impl/tls_connection_posix_unittest.cc",
-        "impl/tls_data_router_posix_unittest.cc",
+        "impl/tls_data_router_unittest.cc",
         "impl/tls_write_buffer_unittest.cc",
         "impl/udp_socket_posix_unittest.cc",
-        "impl/udp_socket_reader_posix_unittest.cc",
+        "impl/udp_socket_reader_unittest.cc",
       ]
     }
 

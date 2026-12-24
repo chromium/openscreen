@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include "platform/impl/tls_data_router_posix.h"
+#include "platform/impl/tls_data_router.h"
 
 #include <memory>
 #include <utility>
@@ -11,7 +11,7 @@
 #include "gtest/gtest.h"
 #include "platform/base/ip_address.h"
 #include "platform/impl/stream_socket_posix.h"
-#include "platform/impl/tls_connection_posix.h"
+#include "platform/impl/tls_connection.h"
 #include "platform/test/fake_clock.h"
 #include "platform/test/fake_task_runner.h"
 
@@ -40,24 +40,24 @@ class MockSocket : public StreamSocketPosix {
   SocketHandle handle;
 };
 
-class MockConnection : public TlsConnectionPosix {
+class MockConnection : public TlsConnectionImpl {
  public:
   explicit MockConnection(int fd, TaskRunner& task_runner)
-      : TlsConnectionPosix(std::make_unique<MockSocket>(fd), task_runner) {}
+      : TlsConnectionImpl(std::make_unique<MockSocket>(fd), task_runner) {}
   MOCK_METHOD0(SendAvailableBytes, void());
   MOCK_METHOD0(TryReceiveMessage, void());
 };
 
 }  // namespace
 
-class TestingDataRouter : public TlsDataRouterPosix {
+class TestingDataRouter : public TlsDataRouter {
  public:
   explicit TestingDataRouter(SocketHandleWaiter* waiter)
-      : TlsDataRouterPosix(waiter) {
+      : TlsDataRouter(waiter) {
     disable_locking_for_testing_ = true;
   }
 
-  using TlsDataRouterPosix::IsSocketWatched;
+  using TlsDataRouter::IsSocketWatched;
 
   bool AnySocketsWatched() {
     std::lock_guard<std::mutex> lock(accept_socket_mutex_);

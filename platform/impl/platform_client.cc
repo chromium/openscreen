@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include "platform/impl/platform_client_posix.h"
+#include "platform/impl/platform_client.h"
 
 #ifdef __ANDROID__
 #include <errno.h>
@@ -16,7 +16,8 @@
 #include <vector>
 
 #include "platform/base/trivial_clock_traits.h"
-#include "platform/impl/udp_socket_reader_posix.h"
+#include "platform/impl/socket_handle_waiter_posix.h"
+#include "platform/impl/udp_socket_reader.h"
 #include "util/osp_logging.h"
 
 namespace openscreen {
@@ -24,49 +25,48 @@ namespace openscreen {
 using clock_operators::operator<<;
 
 // static
-PlatformClientPosix* PlatformClientPosix::instance_ = nullptr;
+PlatformClientImpl* PlatformClientImpl::instance_ = nullptr;
 
 // static
-void PlatformClientPosix::Create(Clock::duration networking_operation_timeout,
-                                 std::unique_ptr<TaskRunnerImpl> task_runner) {
-  SetInstance(new PlatformClientPosix(networking_operation_timeout,
-                                      std::move(task_runner)));
+void PlatformClientImpl::Create(Clock::duration networking_operation_timeout,
+                                std::unique_ptr<TaskRunnerImpl> task_runner) {
+  SetInstance(new PlatformClientImpl(networking_operation_timeout,
+                                     std::move(task_runner)));
 }
 
 // static
-void PlatformClientPosix::Create(Clock::duration networking_operation_timeout) {
-  SetInstance(new PlatformClientPosix(networking_operation_timeout));
+void PlatformClientImpl::Create(Clock::duration networking_operation_timeout) {
+  SetInstance(new PlatformClientImpl(networking_operation_timeout));
 }
 
 // static
-void PlatformClientPosix::ShutDown() {
+void PlatformClientImpl::ShutDown() {
   OSP_CHECK(instance_);
   delete instance_;
   instance_ = nullptr;
 }
 
-TlsDataRouterPosix* PlatformClientPosix::tls_data_router() {
+TlsDataRouter* PlatformClientImpl::tls_data_router() {
   std::call_once(tls_data_router_initialization_, [this]() {
-    tls_data_router_ =
-        std::make_unique<TlsDataRouterPosix>(socket_handle_waiter());
+    tls_data_router_ = std::make_unique<TlsDataRouter>(socket_handle_waiter());
     tls_data_router_created_.store(true);
   });
   return tls_data_router_.get();
 }
 
-UdpSocketReaderPosix* PlatformClientPosix::udp_socket_reader() {
+UdpSocketReader* PlatformClientImpl::udp_socket_reader() {
   std::call_once(udp_socket_reader_initialization_, [this]() {
     udp_socket_reader_ =
-        std::make_unique<UdpSocketReaderPosix>(*socket_handle_waiter());
+        std::make_unique<UdpSocketReader>(*socket_handle_waiter());
   });
   return udp_socket_reader_.get();
 }
 
-TaskRunner& PlatformClientPosix::GetTaskRunner() {
+TaskRunner& PlatformClientImpl::GetTaskRunner() {
   return *task_runner_;
 }
 
-PlatformClientPosix::~PlatformClientPosix() {
+PlatformClientImpl::~PlatformClientImpl() {
   OSP_DVLOG << "Shutting down the Task Runner...";
   task_runner_->RequestStopSoon();
   if (task_runner_thread_ && task_runner_thread_->joinable()) {
@@ -81,39 +81,39 @@ PlatformClientPosix::~PlatformClientPosix() {
 }
 
 // static
-void PlatformClientPosix::SetInstance(PlatformClientPosix* instance) {
+void PlatformClientImpl::SetInstance(PlatformClientImpl* instance) {
   OSP_CHECK(!instance_);
   instance_ = instance;
 }
 
-PlatformClientPosix::PlatformClientPosix(
+PlatformClientImpl::PlatformClientImpl(
     Clock::duration networking_operation_timeout)
     : task_runner_(new TaskRunnerImpl(Clock::now)),
       networking_loop_timeout_(networking_operation_timeout),
-      networking_loop_thread_(&PlatformClientPosix::RunNetworkLoopUntilStopped,
+      networking_loop_thread_(&PlatformClientImpl::RunNetworkLoopUntilStopped,
                               this),
       task_runner_thread_(
           std::thread(&TaskRunnerImpl::RunUntilStopped, task_runner_.get())) {}
 
-PlatformClientPosix::PlatformClientPosix(
+PlatformClientImpl::PlatformClientImpl(
     Clock::duration networking_operation_timeout,
     std::unique_ptr<TaskRunnerImpl> task_runner)
     : task_runner_(std::move(task_runner)),
       networking_loop_timeout_(networking_operation_timeout),
-      networking_loop_thread_(&PlatformClientPosix::RunNetworkLoopUntilStopped,
+      networking_loop_thread_(&PlatformClientImpl::RunNetworkLoopUntilStopped,
                               this) {}
 
-SocketHandleWaiterPosix* PlatformClientPosix::socket_handle_waiter() {
+SocketHandleWaiterImpl* PlatformClientImpl::socket_handle_waiter() {
   std::call_once(waiter_initialization_, [this]() {
-    waiter_ = std::make_unique<SocketHandleWaiterPosix>(&Clock::now);
+    waiter_ = std::make_unique<SocketHandleWaiterImpl>(&Clock::now);
     waiter_created_.store(true);
   });
   return waiter_.get();
 }
 
-void PlatformClientPosix::RunNetworkLoopUntilStopped() {
+void PlatformClientImpl::RunNetworkLoopUntilStopped() {
 #ifdef __ANDROID__
-  // On Android, PlatformClientPosix may be constructed from a background
+  // On Android, PlatformClientImpl may be constructed from a background
   // priority thread (e.g. THREAD_PRIORITY_BACKGROUND, nice +10) in the
   // embedding app, and the networking thread inherits that nice value. Under
   // load, the scheduler can then starve this thread, delaying socket

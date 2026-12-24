@@ -2,15 +2,15 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include "platform/impl/socket_address_posix.h"
+#include "platform/impl/socket_address.h"
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
 namespace openscreen {
 
-TEST(SocketAddressPosixTest, IPv4SocketAddressConvertsSuccessfully) {
-  const SocketAddressPosix address(IPEndpoint{{1, 2, 3, 4}, 80});
+TEST(SocketAddressTest, IPv4SocketAddressConvertsSuccessfully) {
+  const SocketAddress address(IPEndpoint{{1, 2, 3, 4}, 80});
 
   const sockaddr_in* v4_address =
       reinterpret_cast<const sockaddr_in*>(address.address());
@@ -24,8 +24,8 @@ TEST(SocketAddressPosixTest, IPv4SocketAddressConvertsSuccessfully) {
   EXPECT_EQ(address.version(), IPAddress::Version::kV4);
 }
 
-TEST(SocketAddressPosixTest, IPv6SocketAddressConvertsSuccessfully) {
-  const SocketAddressPosix address(IPEndpoint{
+TEST(SocketAddressTest, IPv6SocketAddressConvertsSuccessfully) {
+  const SocketAddress address(IPEndpoint{
       {0x0102, 0x0304, 0x0506, 0x0708, 0x090a, 0x0b0c, 0x0d0e, 0x0f10}, 80});
 
   const sockaddr_in6* v6_address =
@@ -43,14 +43,14 @@ TEST(SocketAddressPosixTest, IPv6SocketAddressConvertsSuccessfully) {
   EXPECT_EQ(address.version(), IPAddress::Version::kV6);
 }
 
-TEST(SocketAddressPosixTest, IPv4ConvertsSuccessfully) {
+TEST(SocketAddressTest, IPv4ConvertsSuccessfully) {
   struct sockaddr_in address;
   address.sin_family = AF_INET;
   address.sin_port = ntohs(80);
   address.sin_addr.s_addr = 67305985u;
 
   struct sockaddr* casted = reinterpret_cast<struct sockaddr*>(&address);
-  SocketAddressPosix address_posix(*casted);
+  SocketAddress address_posix(*casted);
   const sockaddr_in* v4_address =
       reinterpret_cast<const sockaddr_in*>(address_posix.address());
 
@@ -61,7 +61,7 @@ TEST(SocketAddressPosixTest, IPv4ConvertsSuccessfully) {
   EXPECT_EQ(address_posix.endpoint(), expected_address);
 }
 
-TEST(SocketAddressPosixTest, IPv6ConvertsSuccessfully) {
+TEST(SocketAddressTest, IPv6ConvertsSuccessfully) {
   const unsigned char kExpectedAddress[16] = {1, 2,  3,  4,  5,  6,  7,  8,
                                               9, 10, 11, 12, 13, 14, 15, 16};
 
@@ -73,7 +73,7 @@ TEST(SocketAddressPosixTest, IPv6ConvertsSuccessfully) {
   memcpy(&address.sin6_addr.s6_addr, kExpectedAddress, 16);
 
   struct sockaddr* casted = reinterpret_cast<struct sockaddr*>(&address);
-  SocketAddressPosix address_posix(*casted);
+  SocketAddress address_posix(*casted);
   const sockaddr_in6* v6_address =
       reinterpret_cast<const sockaddr_in6*>(address_posix.address());
 

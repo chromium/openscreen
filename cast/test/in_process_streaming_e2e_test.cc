@@ -22,7 +22,7 @@
 #include "gtest/gtest.h"
 #include "platform/api/time.h"
 #include "platform/base/ip_address.h"
-#include "platform/impl/platform_client_posix.h"
+#include "platform/impl/platform_client.h"
 #include "platform/impl/task_runner.h"
 #include "testing/util/task_util.h"
 #include "util/alarm.h"
@@ -296,8 +296,8 @@ class TestReceiverSessionClient final : public ReceiverSession::Client {
 class InProcessStreamingE2ETest : public ::testing::Test {
  public:
   void SetUp() override {
-    PlatformClientPosix::Create(std::chrono::milliseconds(10));
-    task_runner_ = &PlatformClientPosix::GetInstance()->GetTaskRunner();
+    PlatformClientImpl::Create(std::chrono::milliseconds(10));
+    task_runner_ = &PlatformClientImpl::GetInstance()->GetTaskRunner();
 
     RunOnTaskRunner(*task_runner_, [this]() {
       message_ports_ = std::make_unique<AsyncMessagePortPair>(
@@ -351,7 +351,7 @@ class InProcessStreamingE2ETest : public ::testing::Test {
       receiver_env_.reset();
       message_ports_.reset();
     });
-    PlatformClientPosix::ShutDown();
+    PlatformClientImpl::ShutDown();
   }
 
   void WaitForNegotiation() {

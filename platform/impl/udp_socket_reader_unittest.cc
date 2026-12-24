@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include "platform/impl/udp_socket_reader_posix.h"
+#include "platform/impl/udp_socket_reader.h"
 
 #include <memory>
 
@@ -91,10 +91,10 @@ class MockTaskRunner final : public TaskRunner {
 }  // namespace
 
 // Class extending NetworkWaiter to allow for looking at protected data.
-class TestingUdpSocketReader final : public UdpSocketReaderPosix {
+class TestingUdpSocketReader final : public UdpSocketReader {
  public:
   explicit TestingUdpSocketReader(SocketHandleWaiter& waiter)
-      : UdpSocketReaderPosix(waiter) {}
+      : UdpSocketReader(waiter) {}
 
   void OnDestroy(UdpSocket* socket) override {
     OnDelete(static_cast<UdpSocketPosix*>(socket), true);

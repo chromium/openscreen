@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifndef PLATFORM_IMPL_PLATFORM_CLIENT_POSIX_H_
-#define PLATFORM_IMPL_PLATFORM_CLIENT_POSIX_H_
+#ifndef PLATFORM_IMPL_PLATFORM_CLIENT_H_
+#define PLATFORM_IMPL_PLATFORM_CLIENT_H_
 
 #include <atomic>
 #include <memory>
@@ -13,19 +13,20 @@
 #include <vector>
 
 #include "platform/api/time.h"
-#include "platform/impl/socket_handle_waiter_posix.h"
+#include "platform/impl/socket_handle_waiter.h"
+#include "platform/impl/socket_types.h"
 #include "platform/impl/task_runner.h"
-#include "platform/impl/tls_data_router_posix.h"
+#include "platform/impl/tls_data_router.h"
 
 namespace openscreen {
 
-class UdpSocketReaderPosix;
+class UdpSocketReader;
 
 // Creates and provides access to singletons used by the default platform
 // implementation. An instance must be created before an application uses any
 // public modules in the Open Screen Library.
 //
-// ShutDown() should be called to destroy the PlatformClientPosix's singletons
+// ShutDown() should be called to destroy the PlatformClientImpl's singletons
 // and TaskRunner to save resources when library APIs are not in use.
 // ShutDown() calls TaskRunner::RunUntilStopped() to run any pending cleanup
 // tasks.
@@ -33,7 +34,7 @@ class UdpSocketReaderPosix;
 // Create and ShutDown must be called in the same sequence.
 //
 // FIXME: Remove Create and Shutdown and use the ctor/dtor directly.
-class PlatformClientPosix {
+class PlatformClientImpl {
  public:
   // Initializes the platform implementation.
   //
@@ -60,20 +61,20 @@ class PlatformClientPosix {
   // library, Create() must be called again.
   static void ShutDown();
 
-  static PlatformClientPosix* GetInstance() { return instance_; }
+  static PlatformClientImpl* GetInstance() { return instance_; }
 
-  PlatformClientPosix(const PlatformClientPosix&) = delete;
-  PlatformClientPosix(PlatformClientPosix&&) noexcept = delete;
-  PlatformClientPosix& operator=(const PlatformClientPosix&) = delete;
-  PlatformClientPosix& operator=(PlatformClientPosix&&) = delete;
+  PlatformClientImpl(const PlatformClientImpl&) = delete;
+  PlatformClientImpl(PlatformClientImpl&&) noexcept = delete;
+  PlatformClientImpl& operator=(const PlatformClientImpl&) = delete;
+  PlatformClientImpl& operator=(PlatformClientImpl&&) = delete;
 
   // This method is thread-safe.
   // FIXME: Rename to GetTlsDataRouter()
-  TlsDataRouterPosix* tls_data_router();
+  TlsDataRouter* tls_data_router();
 
   // This method is thread-safe.
   // FIXME: Rename to GetUdpSocketReader()
-  UdpSocketReaderPosix* udp_socket_reader();
+  UdpSocketReader* udp_socket_reader();
 
   // Returns the TaskRunner associated with this PlatformClient.
   // NOTE: This method is expected to be thread safe.
@@ -81,18 +82,18 @@ class PlatformClientPosix {
 
  protected:
   // Called by ShutDown().
-  ~PlatformClientPosix();
+  ~PlatformClientImpl();
 
-  static void SetInstance(PlatformClientPosix* client);
+  static void SetInstance(PlatformClientImpl* client);
 
  private:
-  explicit PlatformClientPosix(Clock::duration networking_operation_timeout);
+  explicit PlatformClientImpl(Clock::duration networking_operation_timeout);
 
-  PlatformClientPosix(Clock::duration networking_operation_timeout,
-                      std::unique_ptr<TaskRunnerImpl> task_runner);
+  PlatformClientImpl(Clock::duration networking_operation_timeout,
+                     std::unique_ptr<TaskRunnerImpl> task_runner);
 
   // This method is thread-safe.
-  SocketHandleWaiterPosix* socket_handle_waiter();
+  SocketHandleWaiterImpl* socket_handle_waiter();
 
   void RunNetworkLoopUntilStopped();
 
@@ -113,18 +114,18 @@ class PlatformClientPosix {
   std::once_flag tls_data_router_initialization_;
 
   // Instance objects are created at runtime when they are first needed.
-  std::unique_ptr<SocketHandleWaiterPosix> waiter_;
-  std::unique_ptr<UdpSocketReaderPosix> udp_socket_reader_;
-  std::unique_ptr<TlsDataRouterPosix> tls_data_router_;
+  std::unique_ptr<SocketHandleWaiterImpl> waiter_;
+  std::unique_ptr<UdpSocketReader> udp_socket_reader_;
+  std::unique_ptr<TlsDataRouter> tls_data_router_;
 
   // Threads for running TaskRunner and OperationLoop instances.
   // NOTE: These must be declared last to avoid nondterministic failures.
   std::thread networking_loop_thread_;
   std::optional<std::thread> task_runner_thread_;
 
-  static PlatformClientPosix* instance_;
+  static PlatformClientImpl* instance_;
 };
 
 }  // namespace openscreen
 
-#endif  // PLATFORM_IMPL_PLATFORM_CLIENT_POSIX_H_
+#endif  // PLATFORM_IMPL_PLATFORM_CLIENT_H_

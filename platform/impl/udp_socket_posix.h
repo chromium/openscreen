@@ -9,7 +9,7 @@
 
 #include "build/build_config.h"
 #include "platform/api/udp_socket.h"
-#include "platform/impl/platform_client_posix.h"
+#include "platform/impl/platform_client.h"
 #include "platform/impl/socket_handle_posix.h"
 #include "util/raw_ptr.h"
 #include "util/raw_ref.h"
@@ -17,8 +17,8 @@
 
 namespace openscreen {
 
-class SocketAddressPosix;
-class UdpSocketReaderPosix;
+class SocketAddress;
+class UdpSocketReader;
 
 // Threading: All public methods must be called on the same thread--the one
 // executing the TaskRunner. All non-public methods, except ReceiveMessage(),
@@ -27,12 +27,12 @@ class UdpSocketPosix : public UdpSocket {
  public:
   // Creates a new UdpSocketPosix. The provided client and task_runner must
   // exist for the duration of this socket's lifetime.
-  UdpSocketPosix(TaskRunner& task_runner,
-                 Client* client,
-                 SocketHandle handle,
-                 const IPEndpoint& local_endpoint,
-                 PlatformClientPosix* platform_client =
-                     PlatformClientPosix::GetInstance());
+  UdpSocketPosix(
+      TaskRunner& task_runner,
+      Client* client,
+      SocketHandle handle,
+      const IPEndpoint& local_endpoint,
+      PlatformClientImpl* platform_client = PlatformClientImpl::GetInstance());
   UdpSocketPosix(const UdpSocketPosix&) = delete;
   UdpSocketPosix(UdpSocketPosix&&) noexcept = delete;
   UdpSocketPosix& operator=(const UdpSocketPosix&) = delete;
@@ -62,9 +62,9 @@ class UdpSocketPosix : public UdpSocket {
 #endif  // ENABLE_UDP_GSO
 
  protected:
-  friend class UdpSocketReaderPosix;
+  friend class UdpSocketReader;
 
-  // Called by UdpSocketReaderPosix to perform a non-blocking read on the socket
+  // Called by UdpSocketReader to perform a non-blocking read on the socket
   // and then dispatch the packet to this socket's Client. This method is the
   // only one in this class possibly being called from another thread.
   void ReceiveMessage();
@@ -76,21 +76,21 @@ class UdpSocketPosix : public UdpSocket {
 
   bool is_closed() const { return handle_.fd < 0; }
   void Close();
-  bool SendSingleMessage(ByteView data, const SocketAddressPosix& dest_address);
+  bool SendSingleMessage(ByteView data, const SocketAddress& dest_address);
 
 #if ENABLE_UDP_GSO
   enum class GsoResult { kSent, kFallbackToMmsg, kError };
   void SendMessagesGso(std::span<const ByteView> messages,
-                       const SocketAddressPosix& dest_address);
+                       const SocketAddress& dest_address);
   GsoResult TrySendMessagesGso(std::span<const ByteView> messages,
                                size_t total_bytes,
-                               const SocketAddressPosix& dest_address);
+                               const SocketAddress& dest_address);
   // Sends `messages` via sendmmsg() (or sendmsg() for a single message).
   // Returns false on a fatal/socket error (already reported via
   // Client::OnSendError()); callers must not re-send `messages` because a
   // prefix of the batch may already have been transmitted.
   bool SendMessagesMmsg(std::span<const ByteView> messages,
-                        const SocketAddressPosix& dest_address);
+                        const SocketAddress& dest_address);
 #endif  // ENABLE_UDP_GSO
 
   // Task runner to use for queuing `client_` callbacks.
@@ -124,7 +124,7 @@ class UdpSocketPosix : public UdpSocket {
 
   WeakPtrFactory<UdpSocketPosix> weak_factory_{this};
 
-  const raw_ptr<PlatformClientPosix> platform_client_;
+  const raw_ptr<PlatformClientImpl> platform_client_;
 };
 
 }  // namespace openscreen

@@ -25,8 +25,8 @@ class CastRuntime {
 
  private:
   // Note: CastRuntime does not own the task runner. It is owned by the
-  // PlatformClientPosix. Returning this pointer is safe because the
-  // PlatformClientPosix is guaranteed to outlive this CastRuntime instance.
+  // PlatformClientImpl. Returning this pointer is safe because the
+  // PlatformClientImpl is guaranteed to outlive this CastRuntime instance.
   raw_ptr<TaskRunnerImpl> task_runner_ = nullptr;
   std::thread event_loop_thread_;
 };

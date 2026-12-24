@@ -24,7 +24,7 @@
 #include "platform/api/udp_socket.h"
 #include "platform/base/interface_info.h"
 #include "platform/impl/network_interface.h"
-#include "platform/impl/platform_client_posix.h"
+#include "platform/impl/platform_client.h"
 #include "platform/impl/task_runner.h"
 #include "testing/util/task_util.h"
 #include "util/chrono_helpers.h"
@@ -134,14 +134,14 @@ class DiscoveryE2ETest : public testing::Test {
     // Sleep to let any packets clear off the network before further tests.
     std::this_thread::sleep_for(milliseconds(500));
 
-    PlatformClientPosix::Create(milliseconds(50));
-    task_runner_ = &PlatformClientPosix::GetInstance()->GetTaskRunner();
+    PlatformClientImpl::Create(milliseconds(50));
+    task_runner_ = &PlatformClientImpl::GetInstance()->GetTaskRunner();
   }
 
   ~DiscoveryE2ETest() {
     OSP_LOG_INFO << "TEST COMPLETE!";
     dnssd_service_.reset();
-    PlatformClientPosix::ShutDown();
+    PlatformClientImpl::ShutDown();
   }
 
  protected:

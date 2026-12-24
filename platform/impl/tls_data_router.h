@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifndef PLATFORM_IMPL_TLS_DATA_ROUTER_POSIX_H_
-#define PLATFORM_IMPL_TLS_DATA_ROUTER_POSIX_H_
+#ifndef PLATFORM_IMPL_TLS_DATA_ROUTER_H_
+#define PLATFORM_IMPL_TLS_DATA_ROUTER_H_
 
 #include <memory>
 #include <mutex>
@@ -12,14 +12,14 @@
 
 #include "platform/api/time.h"
 #include "platform/impl/socket_handle_waiter.h"
+#include "platform/impl/socket_types.h"
 #include "util/osp_logging.h"
 #include "util/raw_ptr.h"
 #include "util/thread_annotations.h"
 
 namespace openscreen {
 
-class StreamSocketPosix;
-class TlsConnectionPosix;
+class TlsConnectionImpl;
 
 // This class is responsible for 3 operations:
 //   1) Listen for incoming connections on registed StreamSockets.
@@ -33,7 +33,7 @@ class TlsConnectionPosix;
 // of them should block. Additionally, this class must ensure that deletions of
 // the above types do not occur while a socket/connection is currently being
 // accessed from the networking thread.
-class TlsDataRouterPosix : public SocketHandleWaiter::Subscriber {
+class TlsDataRouter : public SocketHandleWaiter::Subscriber {
  public:
   class SocketObserver {
    public:
@@ -42,30 +42,29 @@ class TlsDataRouterPosix : public SocketHandleWaiter::Subscriber {
     // Socket creation shouldn't occur on the Networking thread, so pass the
     // socket to the observer and expect them to call socket->Accept() on the
     // correct thread.
-    virtual void OnConnectionPending(StreamSocketPosix* socket) = 0;
+    virtual void OnConnectionPending(StreamSocketImpl* socket) = 0;
   };
 
   // The provided SocketHandleWaiter is expected to live for the duration of
   // this object's lifetime.
-  TlsDataRouterPosix(
-      SocketHandleWaiter* waiter,
-      std::function<Clock::time_point()> now_function = Clock::now);
-  TlsDataRouterPosix(const TlsDataRouterPosix&) = delete;
-  TlsDataRouterPosix(TlsDataRouterPosix&&) noexcept = delete;
-  TlsDataRouterPosix& operator=(const TlsDataRouterPosix&) = delete;
-  TlsDataRouterPosix& operator=(TlsDataRouterPosix&&) = delete;
-  ~TlsDataRouterPosix() override;
+  TlsDataRouter(SocketHandleWaiter* waiter,
+                std::function<Clock::time_point()> now_function = Clock::now);
+  TlsDataRouter(const TlsDataRouter&) = delete;
+  TlsDataRouter(TlsDataRouter&&) noexcept = delete;
+  TlsDataRouter& operator=(const TlsDataRouter&) = delete;
+  TlsDataRouter& operator=(TlsDataRouter&&) = delete;
+  ~TlsDataRouter() override;
 
   // Register a TlsConnection that should be watched for readable and writable
   // data.
-  void RegisterConnection(TlsConnectionPosix* connection);
+  void RegisterConnection(TlsConnectionImpl* connection);
 
   // Deregister a TlsConnection.
-  void DeregisterConnection(TlsConnectionPosix* connection);
+  void DeregisterConnection(TlsConnectionImpl* connection);
 
   // Takes ownership of a StreamSocket and registers that it should be watched
   // for incoming TCP connections with the SocketHandleWaiter.
-  void RegisterAcceptObserver(std::unique_ptr<StreamSocketPosix> socket,
+  void RegisterAcceptObserver(std::unique_ptr<StreamSocketImpl> socket,
                               SocketObserver* observer);
 
   // Stops watching TCP sockets added by a particular observer for incoming
@@ -76,10 +75,11 @@ class TlsDataRouterPosix : public SocketHandleWaiter::Subscriber {
   void ProcessReadyHandle(SocketHandleWaiter::SocketHandleRef handle,
                           uint32_t flags) override;
   bool HasPendingWrite(SocketHandleWaiter::SocketHandleRef handle) override;
+
  protected:
   // Determines if the provided socket is currently being watched by this
   // instance.
-  bool IsSocketWatched(StreamSocketPosix* socket) const;
+  bool IsSocketWatched(StreamSocketImpl* socket) const;
 
   virtual bool HasTimedOut(Clock::time_point start_time,
                            Clock::duration timeout);
@@ -102,17 +102,17 @@ class TlsDataRouterPosix : public SocketHandleWaiter::Subscriber {
 
   // Mapping from all sockets to the observer that should be called when the
   // socket recognizes an incoming connection.
-  std::unordered_map<raw_ptr<StreamSocketPosix>, raw_ptr<SocketObserver>>
+  std::unordered_map<raw_ptr<StreamSocketImpl>, raw_ptr<SocketObserver>>
       accept_socket_mappings_ OSP_GUARDED_BY(accept_socket_mutex_);
 
-  // Set of all TlsConnectionPosix objects currently registered.
-  std::vector<raw_ptr<TlsConnectionPosix>> connections_
+  // Set of all TlsConnectionImpl objects currently registered.
+  std::vector<raw_ptr<TlsConnectionImpl>> connections_
       OSP_GUARDED_BY(connections_mutex_);
 
   // StreamSockets currently owned by this object, being watched for
-  std::vector<std::unique_ptr<StreamSocketPosix>> accept_stream_sockets_;
+  std::vector<std::unique_ptr<StreamSocketImpl>> accept_stream_sockets_;
 };
 
 }  // namespace openscreen
 
-#endif  // PLATFORM_IMPL_TLS_DATA_ROUTER_POSIX_H_
+#endif  // PLATFORM_IMPL_TLS_DATA_ROUTER_H_

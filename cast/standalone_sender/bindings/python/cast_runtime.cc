@@ -9,7 +9,7 @@
 #include <utility>
 
 #include "platform/api/time.h"
-#include "platform/impl/platform_client_posix.h"
+#include "platform/impl/platform_client.h"
 #include "platform/impl/task_runner.h"
 
 namespace openscreen {
@@ -21,8 +21,8 @@ namespace openscreen::cast {
 CastRuntime::CastRuntime() {
   auto task_runner = std::make_unique<TaskRunnerImpl>(&Clock::now);
   task_runner_ = task_runner.get();
-  PlatformClientPosix::Create(std::chrono::milliseconds(50),
-                              std::move(task_runner));
+  PlatformClientImpl::Create(std::chrono::milliseconds(50),
+                             std::move(task_runner));
 
   event_loop_thread_ =
       std::thread([runner = task_runner_.get()] { runner->RunUntilStopped(); });
@@ -37,7 +37,7 @@ CastRuntime::~CastRuntime() {
     event_loop_thread_.join();
   }
 
-  PlatformClientPosix::ShutDown();
+  PlatformClientImpl::ShutDown();
 }
 
 }  // namespace openscreen::cast

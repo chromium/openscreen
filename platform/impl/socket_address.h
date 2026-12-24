@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifndef PLATFORM_IMPL_SOCKET_ADDRESS_POSIX_H_
-#define PLATFORM_IMPL_SOCKET_ADDRESS_POSIX_H_
+#ifndef PLATFORM_IMPL_SOCKET_ADDRESS_H_
+#define PLATFORM_IMPL_SOCKET_ADDRESS_H_
 
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -18,15 +18,15 @@
 
 namespace openscreen {
 
-class SocketAddressPosix {
+class SocketAddress {
  public:
-  explicit SocketAddressPosix(const struct sockaddr& address);
-  explicit SocketAddressPosix(const IPEndpoint& endpoint);
+  explicit SocketAddress(const struct sockaddr& address);
+  explicit SocketAddress(const IPEndpoint& endpoint);
 
-  SocketAddressPosix(const SocketAddressPosix&) = default;
-  SocketAddressPosix(SocketAddressPosix&&) noexcept = default;
-  SocketAddressPosix& operator=(const SocketAddressPosix&) = default;
-  SocketAddressPosix& operator=(SocketAddressPosix&&) noexcept = default;
+  SocketAddress(const SocketAddress&) = default;
+  SocketAddress(SocketAddress&&) noexcept = default;
+  SocketAddress& operator=(const SocketAddress&) = default;
+  SocketAddress& operator=(SocketAddress&&) noexcept = default;
 
   struct sockaddr* address();
   const struct sockaddr* address() const;
@@ -63,4 +63,4 @@ struct sockaddr_in6 ToSockAddrIn6(const IPEndpoint& endpoint);
 
 }  // namespace openscreen
 
-#endif  // PLATFORM_IMPL_SOCKET_ADDRESS_POSIX_H_
+#endif  // PLATFORM_IMPL_SOCKET_ADDRESS_H_

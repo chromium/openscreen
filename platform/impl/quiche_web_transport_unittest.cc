@@ -14,7 +14,7 @@
 #include "gtest/gtest.h"
 #include "platform/api/web_transport.h"
 #include "platform/base/ip_address.h"
-#include "platform/impl/platform_client_posix.h"
+#include "platform/impl/platform_client.h"
 #include "testing/util/task_util.h"
 
 namespace openscreen {
@@ -121,13 +121,13 @@ class QuicheWebTransportTest : public ::testing::Test {
   void SetUp() override {
     // Start the POSIX platform client which starts the network event loop
     // thread.
-    PlatformClientPosix::Create(std::chrono::milliseconds(10));
+    PlatformClientImpl::Create(std::chrono::milliseconds(10));
   }
 
-  void TearDown() override { PlatformClientPosix::ShutDown(); }
+  void TearDown() override { PlatformClientImpl::ShutDown(); }
 
   TaskRunner& GetTaskRunner() {
-    return PlatformClientPosix::GetInstance()->GetTaskRunner();
+    return PlatformClientImpl::GetInstance()->GetTaskRunner();
   }
 };
 

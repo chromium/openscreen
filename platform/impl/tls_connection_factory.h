@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifndef PLATFORM_IMPL_TLS_CONNECTION_FACTORY_POSIX_H_
-#define PLATFORM_IMPL_TLS_CONNECTION_FACTORY_POSIX_H_
+#ifndef PLATFORM_IMPL_TLS_CONNECTION_FACTORY_H_
+#define PLATFORM_IMPL_TLS_CONNECTION_FACTORY_H_
 
 #include <openssl/ssl.h>
 
@@ -15,8 +15,8 @@
 #include "platform/api/tls_connection_factory.h"
 #include "platform/base/error.h"
 #include "platform/base/trivial_clock_traits.h"
-#include "platform/impl/platform_client_posix.h"
-#include "platform/impl/tls_data_router_posix.h"
+#include "platform/impl/platform_client.h"
+#include "platform/impl/tls_data_router.h"
 #include "util/flat_map.h"
 #include "util/raw_ptr.h"
 #include "util/raw_ref.h"
@@ -26,22 +26,21 @@ namespace openscreen {
 
 class StreamSocket;
 
-class TlsConnectionFactoryPosix : public TlsConnectionFactory,
-                                  public TlsDataRouterPosix::SocketObserver {
-  friend class TlsConnectionFactoryPosixTest;
+class TlsConnectionFactoryImpl : public TlsConnectionFactory,
+                                 public TlsDataRouter::SocketObserver {
+  friend class TlsConnectionFactoryImplTest;
 
  public:
-  TlsConnectionFactoryPosix(
+  TlsConnectionFactoryImpl(
       Client& client,
       TaskRunner& task_runner,
-      PlatformClientPosix* platform_client = PlatformClientPosix::GetInstance(),
+      PlatformClientImpl* platform_client = PlatformClientImpl::GetInstance(),
       ClockNowFunctionPtr now_function = &Clock::now);
-  TlsConnectionFactoryPosix(const TlsConnectionFactoryPosix&) = delete;
-  TlsConnectionFactoryPosix(TlsConnectionFactoryPosix&&) noexcept = delete;
-  TlsConnectionFactoryPosix& operator=(const TlsConnectionFactoryPosix&) =
-      delete;
-  TlsConnectionFactoryPosix& operator=(TlsConnectionFactoryPosix&&) = delete;
-  ~TlsConnectionFactoryPosix() override;
+  TlsConnectionFactoryImpl(const TlsConnectionFactoryImpl&) = delete;
+  TlsConnectionFactoryImpl(TlsConnectionFactoryImpl&&) noexcept = delete;
+  TlsConnectionFactoryImpl& operator=(const TlsConnectionFactoryImpl&) = delete;
+  TlsConnectionFactoryImpl& operator=(TlsConnectionFactoryImpl&&) = delete;
+  ~TlsConnectionFactoryImpl() override;
 
   // TlsConnectionFactory overrides.
   //
@@ -67,15 +66,15 @@ class TlsConnectionFactoryPosix : public TlsConnectionFactory,
     SessionCacheEntry& operator=(const SessionCacheEntry&) = delete;
   };
 
-  // TlsDataRouterPosix::SocketObserver overrides.
-  void OnConnectionPending(StreamSocketPosix* socket) override;
+  // TlsDataRouter::SocketObserver overrides.
+  void OnConnectionPending(StreamSocketImpl* socket) override;
 
   // Configures a new SSL connection when a StreamSocket connection is accepted.
   void OnSocketAccepted(std::unique_ptr<StreamSocket> socket);
 
-  // Configures the SSL connection for the provided TlsConnectionPosix,
+  // Configures the SSL connection for the provided TlsConnectionImpl,
   // returning true if the process is successful, false otherwise.
-  bool ConfigureSsl(TlsConnectionPosix* connection);
+  bool ConfigureSsl(TlsConnectionImpl* connection);
 
   // Ensures that SSL is initialized, then gets a new SSL connection.
   ErrorOr<bssl::UniquePtr<SSL>> GetSslConnection();
@@ -90,8 +89,8 @@ class TlsConnectionFactoryPosix : public TlsConnectionFactory,
 
   // Handles their respective SSL handshake calls.  These will continue to be
   // scheduled on `task_runner_` until the handshake completes.
-  void Connect(std::unique_ptr<TlsConnectionPosix> connection);
-  void Accept(std::unique_ptr<TlsConnectionPosix> connection);
+  void Connect(std::unique_ptr<TlsConnectionImpl> connection);
+  void Accept(std::unique_ptr<TlsConnectionImpl> connection);
 
   // Called on any thread, to post a task to notify the Client that a connection
   // failure or other error has occurred.
@@ -112,7 +111,7 @@ class TlsConnectionFactoryPosix : public TlsConnectionFactory,
 
   const raw_ref<Client> client_;
   const raw_ref<TaskRunner> task_runner_;
-  const raw_ptr<PlatformClientPosix> platform_client_;
+  const raw_ptr<PlatformClientImpl> platform_client_;
 
   // SSL context, for creating SSL Connections via BoringSSL.
   bssl::UniquePtr<SSL_CTX> ssl_context_;
@@ -127,9 +126,9 @@ class TlsConnectionFactoryPosix : public TlsConnectionFactory,
 
   ClockNowFunctionPtr now_function_;
 
-  WeakPtrFactory<TlsConnectionFactoryPosix> weak_factory_{this};
+  WeakPtrFactory<TlsConnectionFactoryImpl> weak_factory_{this};
 };
 
 }  // namespace openscreen
 
-#endif  // PLATFORM_IMPL_TLS_CONNECTION_FACTORY_POSIX_H_
+#endif  // PLATFORM_IMPL_TLS_CONNECTION_FACTORY_H_

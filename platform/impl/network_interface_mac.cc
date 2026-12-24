@@ -23,7 +23,7 @@
 #include "platform/base/ip_address.h"
 #include "platform/impl/network_interface.h"
 #include "platform/impl/scoped_pipe.h"
-#include "platform/impl/socket_address_posix.h"
+#include "platform/impl/socket_address.h"
 #include "util/osp_logging.h"
 #include "util/std_util.h"
 

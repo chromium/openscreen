@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifndef PLATFORM_IMPL_UDP_SOCKET_READER_POSIX_H_
-#define PLATFORM_IMPL_UDP_SOCKET_READER_POSIX_H_
+#ifndef PLATFORM_IMPL_UDP_SOCKET_READER_H_
+#define PLATFORM_IMPL_UDP_SOCKET_READER_H_
 
 #include <map>
 #include <mutex>
@@ -11,9 +11,10 @@
 
 #include "platform/api/task_runner.h"
 #include "platform/api/time.h"
+#include "platform/api/udp_socket.h"
 #include "platform/impl/socket_handle.h"
 #include "platform/impl/socket_handle_waiter.h"
-#include "platform/impl/udp_socket_posix.h"
+#include "platform/impl/socket_types.h"
 #include "util/raw_ptr.h"
 #include "util/raw_ref.h"
 #include "util/thread_annotations.h"
@@ -24,18 +25,18 @@ namespace openscreen {
 // calling the function associated with these sockets once that data is read.
 // NOTE: This class will only function as intended while its RunUntilStopped
 // method is running.
-class UdpSocketReaderPosix : public SocketHandleWaiter::Subscriber {
+class UdpSocketReader : public SocketHandleWaiter::Subscriber {
  public:
   using SocketHandleRef = SocketHandleWaiter::SocketHandleRef;
 
   // Creates a new instance of this object.
   // NOTE: The provided NetworkWaiter must outlive this object.
-  explicit UdpSocketReaderPosix(SocketHandleWaiter& waiter);
-  UdpSocketReaderPosix(const UdpSocketReaderPosix&) = delete;
-  UdpSocketReaderPosix(UdpSocketReaderPosix&&) noexcept = delete;
-  UdpSocketReaderPosix& operator=(const UdpSocketReaderPosix&) = delete;
-  UdpSocketReaderPosix& operator=(UdpSocketReaderPosix&&) = delete;
-  ~UdpSocketReaderPosix() override;
+  explicit UdpSocketReader(SocketHandleWaiter& waiter);
+  UdpSocketReader(const UdpSocketReader&) = delete;
+  UdpSocketReader(UdpSocketReader&&) noexcept = delete;
+  UdpSocketReader& operator=(const UdpSocketReader&) = delete;
+  UdpSocketReader& operator=(UdpSocketReader&&) = delete;
+  ~UdpSocketReader() override;
 
   // Waits for `socket` to be readable and then calls the socket's
   // RecieveMessage(...) method to process the available packet.
@@ -57,16 +58,17 @@ class UdpSocketReaderPosix : public SocketHandleWaiter::Subscriber {
 
   // NOTE: we don't subscribe to write events from the socket handle waiter.
   bool HasPendingWrite(SocketHandleRef handle) override;
+
  protected:
-  bool IsMappedReadForTesting(UdpSocketPosix* socket) const;
+  bool IsMappedReadForTesting(UdpSocketImpl* socket) const;
 
  private:
   // Helper method to allow for OnDestroy calls without blocking.
-  void OnDelete(UdpSocketPosix* socket,
+  void OnDelete(UdpSocketImpl* socket,
                 bool disable_locking_for_testing = false);
 
   // The set of all sockets that are being read from
-  std::vector<raw_ptr<UdpSocketPosix>> sockets_ OSP_GUARDED_BY(mutex_);
+  std::vector<raw_ptr<UdpSocketImpl>> sockets_ OSP_GUARDED_BY(mutex_);
 
   // Mutex to protect against concurrent modification of socket info.
   mutable std::mutex mutex_;
@@ -79,4 +81,4 @@ class UdpSocketReaderPosix : public SocketHandleWaiter::Subscriber {
 
 }  // namespace openscreen
 
-#endif  // PLATFORM_IMPL_UDP_SOCKET_READER_POSIX_H_
+#endif  // PLATFORM_IMPL_UDP_SOCKET_READER_H_

@@ -22,7 +22,7 @@
 #include "platform/base/ip_address.h"
 #include "platform/impl/logging.h"
 #include "platform/impl/network_interface.h"
-#include "platform/impl/platform_client_posix.h"
+#include "platform/impl/platform_client.h"
 #include "platform/impl/task_runner.h"
 #include "platform/impl/text_trace_logging_platform.h"
 #include "third_party/getopt/getopt.h"
@@ -287,8 +287,8 @@ int StandaloneSenderMain(int argc, char* argv[]) {
   }
 
   auto* const task_runner = new TaskRunnerImpl(&Clock::now);
-  PlatformClientPosix::Create(milliseconds(50),
-                              std::unique_ptr<TaskRunnerImpl>(task_runner));
+  PlatformClientImpl::Create(milliseconds(50),
+                             std::unique_ptr<TaskRunnerImpl>(task_runner));
 
   IPEndpoint remote_endpoint = ParseAsEndpoint(args->iface_or_endpoint);
   if (!remote_endpoint.port) {
@@ -361,7 +361,7 @@ int StandaloneSenderMain(int argc, char* argv[]) {
   task_runner->RunUntilStopped();
   OSP_LOG_INFO << "Bye!";
 
-  PlatformClientPosix::ShutDown();
+  PlatformClientImpl::ShutDown();
   return 0;
 }
 

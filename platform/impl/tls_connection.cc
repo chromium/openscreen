@@ -2,17 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include "platform/impl/tls_connection_posix.h"
+#include "platform/impl/tls_connection.h"
 
-#include <errno.h>
-#include <fcntl.h>
-#include <netinet/in.h>
-#include <netinet/ip.h>
 #include <openssl/ssl.h>
-#include <sys/ioctl.h>
-#include <sys/socket.h>
-#include <sys/types.h>
-#include <unistd.h>
 
 #include <atomic>
 #include <cstring>
@@ -25,29 +17,30 @@
 #include "platform/base/byte_span.h"
 #include "platform/base/error.h"
 #include "platform/impl/stream_socket.h"
+#include "platform/impl/stream_socket_posix.h"
 #include "util/crypto/openssl_util.h"
 #include "util/osp_logging.h"
 
 namespace openscreen {
 
-TlsConnectionPosix::TlsConnectionPosix(IPEndpoint local_address,
-                                       TaskRunner& task_runner)
+TlsConnectionImpl::TlsConnectionImpl(IPEndpoint local_address,
+                                     TaskRunner& task_runner)
     : task_runner_(task_runner),
-      socket_(std::make_unique<StreamSocketPosix>(local_address)) {}
+      socket_(std::make_unique<StreamSocketImpl>(local_address)) {}
 
-TlsConnectionPosix::TlsConnectionPosix(IPAddress::Version version,
-                                       TaskRunner& task_runner)
+TlsConnectionImpl::TlsConnectionImpl(IPAddress::Version version,
+                                     TaskRunner& task_runner)
     : task_runner_(task_runner),
-      socket_(std::make_unique<StreamSocketPosix>(version)) {}
+      socket_(std::make_unique<StreamSocketImpl>(version)) {}
 
-TlsConnectionPosix::TlsConnectionPosix(std::unique_ptr<StreamSocket> socket,
-                                       TaskRunner& task_runner,
-                                       bssl::UniquePtr<SSL> ssl)
+TlsConnectionImpl::TlsConnectionImpl(std::unique_ptr<StreamSocket> socket,
+                                     TaskRunner& task_runner,
+                                     bssl::UniquePtr<SSL> ssl)
     : task_runner_(task_runner),
       socket_(std::move(socket)),
       ssl_(std::move(ssl)) {}
 
-TlsConnectionPosix::~TlsConnectionPosix() {
+TlsConnectionImpl::~TlsConnectionImpl() {
   if (platform_client_) {
     platform_client_->tls_data_router()->DeregisterConnection(this);
   }
@@ -56,7 +49,7 @@ TlsConnectionPosix::~TlsConnectionPosix() {
   }
 }
 
-void TlsConnectionPosix::TryReceiveMessage() {
+void TlsConnectionImpl::TryReceiveMessage() {
   is_write_blocked_by_read_ = false;
   OSP_CHECK(ssl_);
   constexpr int kMaxApplicationDataBytes = 65536;
@@ -88,12 +81,12 @@ void TlsConnectionPosix::TryReceiveMessage() {
   });
 }
 
-void TlsConnectionPosix::SetClient(Client* client) {
+void TlsConnectionImpl::SetClient(Client* client) {
   OSP_CHECK(task_runner_->IsRunningOnTaskRunner());
   client_ = client;
 }
 
-bool TlsConnectionPosix::Send(ByteView data) {
+bool TlsConnectionImpl::Send(ByteView data) {
   OSP_CHECK(task_runner_->IsRunningOnTaskRunner());
   if (buffer_.Push(data)) {
     return true;
@@ -110,7 +103,7 @@ bool TlsConnectionPosix::Send(ByteView data) {
   return false;
 }
 
-IPEndpoint TlsConnectionPosix::GetRemoteEndpoint() const {
+IPEndpoint TlsConnectionImpl::GetRemoteEndpoint() const {
   OSP_CHECK(task_runner_->IsRunningOnTaskRunner());
 
   std::optional<IPEndpoint> endpoint = socket_->remote_address();
@@ -118,14 +111,14 @@ IPEndpoint TlsConnectionPosix::GetRemoteEndpoint() const {
   return endpoint.value();
 }
 
-void TlsConnectionPosix::RegisterConnectionWithDataRouter(
-    PlatformClientPosix* platform_client) {
+void TlsConnectionImpl::RegisterConnectionWithDataRouter(
+    PlatformClientImpl* platform_client) {
   OSP_CHECK(!platform_client_);
   platform_client_ = platform_client;
   platform_client_->tls_data_router()->RegisterConnection(this);
 }
 
-void TlsConnectionPosix::SendAvailableBytes() {
+void TlsConnectionImpl::SendAvailableBytes() {
   ByteView sendable_bytes = buffer_.GetReadableRegion();
   if (sendable_bytes.empty()) {
     return;
@@ -162,7 +155,7 @@ void TlsConnectionPosix::SendAvailableBytes() {
   }
 }
 
-void TlsConnectionPosix::DispatchError(Error error) {
+void TlsConnectionImpl::DispatchError(Error error) {
   task_runner_->PostTask([weak_this = weak_factory_.GetWeakPtr(),
                           moved_error = std::move(error)]() mutable {
     if (auto* self = weak_this.get()) {

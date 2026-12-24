@@ -20,7 +20,7 @@
 #include "platform/base/ip_address.h"
 #include "platform/impl/logging.h"
 #include "platform/impl/network_interface.h"
-#include "platform/impl/platform_client_posix.h"
+#include "platform/impl/platform_client.h"
 #include "platform/impl/task_runner.h"
 #include "platform/impl/text_trace_logging_platform.h"
 #include "third_party/getopt/getopt.h"
@@ -276,8 +276,8 @@ int RunStandaloneReceiver(int argc, char* argv[]) {
   OSP_CHECK(interface.GetIpAddressV4() || interface.GetIpAddressV6());
 
   auto* const task_runner = new TaskRunnerImpl(&Clock::now);
-  PlatformClientPosix::Create(milliseconds(50),
-                              std::unique_ptr<TaskRunnerImpl>(task_runner));
+  PlatformClientImpl::Create(milliseconds(50),
+                             std::unique_ptr<TaskRunnerImpl>(task_runner));
 
   RunCastService(
       task_runner,
@@ -286,7 +286,7 @@ int RunStandaloneReceiver(int argc, char* argv[]) {
           Uuid::GenerateRandomV4().AsLowercaseString(), args->friendly_name,
           args->model_name, args->enable_discovery, args->enable_dscp,
           args->enable_input_events, args->enable_data_channels, args->port});
-  PlatformClientPosix::ShutDown();
+  PlatformClientImpl::ShutDown();
 
   return 0;
 }

@@ -35,7 +35,7 @@
 #include "platform/base/tls_listen_options.h"
 #include "platform/impl/logging.h"
 #include "platform/impl/network_interface.h"
-#include "platform/impl/platform_client_posix.h"
+#include "platform/impl/platform_client.h"
 #include "testing/util/task_util.h"
 #include "util/crypto/certificate_utils.h"
 #include "util/osp_logging.h"
@@ -159,8 +159,8 @@ class ReceiverSocketsClient
 class CastSocketE2ETest : public ::testing::Test {
  public:
   void SetUp() override {
-    PlatformClientPosix::Create(std::chrono::milliseconds(10));
-    task_runner_ = &PlatformClientPosix::GetInstance()->GetTaskRunner();
+    PlatformClientImpl::Create(std::chrono::milliseconds(10));
+    task_runner_ = &PlatformClientImpl::GetInstance()->GetTaskRunner();
 
     credentials_ =
         std::move(GenerateCredentialsForTesting("Device ID").value());
@@ -212,7 +212,7 @@ class CastSocketE2ETest : public ::testing::Test {
     auth_handler_.reset();
     sender_tls_factory_.reset();
     sender_factory_.reset();
-    PlatformClientPosix::ShutDown();
+    PlatformClientImpl::ShutDown();
   }
 
  protected:

@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifndef PLATFORM_IMPL_TLS_CONNECTION_POSIX_H_
-#define PLATFORM_IMPL_TLS_CONNECTION_POSIX_H_
+#ifndef PLATFORM_IMPL_TLS_CONNECTION_H_
+#define PLATFORM_IMPL_TLS_CONNECTION_H_
 
 #include <openssl/ssl.h>
 
@@ -11,8 +11,8 @@
 #include <memory>
 
 #include "platform/api/tls_connection.h"
-#include "platform/impl/platform_client_posix.h"
-#include "platform/impl/stream_socket_posix.h"
+#include "platform/impl/platform_client.h"
+#include "platform/impl/stream_socket.h"
 #include "platform/impl/tls_write_buffer.h"
 #include "util/raw_ptr.h"
 #include "util/raw_ref.h"
@@ -21,15 +21,15 @@
 namespace openscreen {
 
 class TaskRunner;
-class TlsConnectionFactoryPosix;
+class TlsConnectionFactoryImpl;
 
-class TlsConnectionPosix : public TlsConnection {
+class TlsConnectionImpl : public TlsConnection {
  public:
-  TlsConnectionPosix(const TlsConnectionPosix&) = delete;
-  TlsConnectionPosix(TlsConnectionPosix&&) noexcept = delete;
-  TlsConnectionPosix& operator=(const TlsConnectionPosix&) = delete;
-  TlsConnectionPosix& operator=(TlsConnectionPosix&&) = delete;
-  ~TlsConnectionPosix() override;
+  TlsConnectionImpl(const TlsConnectionImpl&) = delete;
+  TlsConnectionImpl(TlsConnectionImpl&&) noexcept = delete;
+  TlsConnectionImpl& operator=(const TlsConnectionImpl&) = delete;
+  TlsConnectionImpl& operator=(TlsConnectionImpl&&) = delete;
+  ~TlsConnectionImpl() override;
 
   // Sends any available bytes from this connection's buffer_.
   virtual void SendAvailableBytes();
@@ -43,9 +43,9 @@ class TlsConnectionPosix : public TlsConnection {
   bool Send(ByteView data) override;
   IPEndpoint GetRemoteEndpoint() const override;
 
-  // Registers `this` with the platform TlsDataRouterPosix.  This is called
-  // automatically by TlsConnectionFactoryPosix after the handshake completes.
-  void RegisterConnectionWithDataRouter(PlatformClientPosix* platform_client);
+  // Registers `this` with the platform TlsDataRouter.  This is called
+  // automatically by TlsConnectionFactoryImpl after the handshake completes.
+  void RegisterConnectionWithDataRouter(PlatformClientImpl* platform_client);
 
   // Returns true if there is data in the buffer that needs to be written,
   // AND the write path is not currently blocked by a pending read (e.g.
@@ -61,13 +61,13 @@ class TlsConnectionPosix : public TlsConnection {
   const SocketHandle& socket_handle() const { return socket_->socket_handle(); }
 
  protected:
-  friend class TlsConnectionFactoryPosix;
+  friend class TlsConnectionFactoryImpl;
 
-  TlsConnectionPosix(IPEndpoint local_address, TaskRunner& task_runner);
-  TlsConnectionPosix(IPAddress::Version version, TaskRunner& task_runner);
-  TlsConnectionPosix(std::unique_ptr<StreamSocket> socket,
-                     TaskRunner& task_runner,
-                     bssl::UniquePtr<SSL> ssl = nullptr);
+  TlsConnectionImpl(IPEndpoint local_address, TaskRunner& task_runner);
+  TlsConnectionImpl(IPAddress::Version version, TaskRunner& task_runner);
+  TlsConnectionImpl(std::unique_ptr<StreamSocket> socket,
+                    TaskRunner& task_runner,
+                    bssl::UniquePtr<SSL> ssl = nullptr);
 
  private:
   // Called on any thread, to post a task to notify the Client that an `error`
@@ -75,7 +75,7 @@ class TlsConnectionPosix : public TlsConnection {
   void DispatchError(Error error);
 
   const raw_ref<TaskRunner> task_runner_;
-  raw_ptr<PlatformClientPosix> platform_client_ = nullptr;
+  raw_ptr<PlatformClientImpl> platform_client_ = nullptr;
 
   raw_ptr<Client> client_ = nullptr;
 
@@ -87,9 +87,9 @@ class TlsConnectionPosix : public TlsConnection {
   bool is_write_blocked_by_read_ = false;
   std::atomic<bool> write_blocked_{false};
 
-  WeakPtrFactory<TlsConnectionPosix> weak_factory_{this};
+  WeakPtrFactory<TlsConnectionImpl> weak_factory_{this};
 };
 
 }  // namespace openscreen
 
-#endif  // PLATFORM_IMPL_TLS_CONNECTION_POSIX_H_
+#endif  // PLATFORM_IMPL_TLS_CONNECTION_H_

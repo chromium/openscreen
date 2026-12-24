@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include "platform/impl/tls_connection_factory_posix.h"
+#include "platform/impl/tls_connection_factory.h"
 
 #include <openssl/ssl.h>
 
@@ -17,7 +17,7 @@
 
 namespace openscreen {
 
-class TlsConnectionFactoryPosixTest : public ::testing::Test {
+class TlsConnectionFactoryImplTest : public ::testing::Test {
  protected:
   class MockClient : public TlsConnectionFactory::Client {
    public:
@@ -44,7 +44,7 @@ class TlsConnectionFactoryPosixTest : public ::testing::Test {
                 (override));
   };
 
-  TlsConnectionFactoryPosixTest()
+  TlsConnectionFactoryImplTest()
       : clock_(Clock::now()),
         task_runner_(clock_),
         factory_(client_, task_runner_, nullptr, &FakeClock::now) {
@@ -84,11 +84,11 @@ class TlsConnectionFactoryPosixTest : public ::testing::Test {
   FakeClock clock_;
   FakeTaskRunner task_runner_;
   testing::StrictMock<MockClient> client_;
-  TlsConnectionFactoryPosix factory_;
+  TlsConnectionFactoryImpl factory_;
   bssl::UniquePtr<SSL> ssl_;
 };
 
-TEST_F(TlsConnectionFactoryPosixTest, InsertAndLookup) {
+TEST_F(TlsConnectionFactoryImplTest, InsertAndLookup) {
   IPEndpoint remote{{127, 0, 0, 1}, 1234};
   auto session = CreateSession(100);
   SSL_SESSION* session_ptr = session.get();
@@ -107,7 +107,7 @@ TEST_F(TlsConnectionFactoryPosixTest, InsertAndLookup) {
   EXPECT_FALSE(LookupAndSetupSession(remote, ssl_.get()));
 }
 
-TEST_F(TlsConnectionFactoryPosixTest, Expiration) {
+TEST_F(TlsConnectionFactoryImplTest, Expiration) {
   IPEndpoint remote{{127, 0, 0, 1}, 1234};
   auto session = CreateSession(10);  // 10 seconds lifetime
   SSL_SESSION* session_ptr = session.get();
@@ -138,7 +138,7 @@ TEST_F(TlsConnectionFactoryPosixTest, Expiration) {
   EXPECT_EQ(GetCacheSize(), 0u);
 }
 
-TEST_F(TlsConnectionFactoryPosixTest, LRUEviction) {
+TEST_F(TlsConnectionFactoryImplTest, LRUEviction) {
   // Max size is 10 (kSslSessionCacheSize)
   for (int i = 0; i < 10; ++i) {
     IPEndpoint remote{{127, 0, 0, 1}, static_cast<uint16_t>(1000 + i)};
@@ -163,7 +163,7 @@ TEST_F(TlsConnectionFactoryPosixTest, LRUEviction) {
   EXPECT_EQ(GetFrontEndpoint(), second_oldest_remote);
 }
 
-TEST_F(TlsConnectionFactoryPosixTest, LRUUpdateRecency) {
+TEST_F(TlsConnectionFactoryImplTest, LRUUpdateRecency) {
   for (int i = 0; i < 5; ++i) {
     IPEndpoint remote{{127, 0, 0, 1}, static_cast<uint16_t>(1000 + i)};
     SaveSession(remote, CreateSession(100));
@@ -185,7 +185,7 @@ TEST_F(TlsConnectionFactoryPosixTest, LRUUpdateRecency) {
   EXPECT_EQ(GetFrontEndpoint(), new_oldest_remote);
 }
 
-TEST_F(TlsConnectionFactoryPosixTest, CleanupExpiredOnInsert) {
+TEST_F(TlsConnectionFactoryImplTest, CleanupExpiredOnInsert) {
   // Insert 5 sessions with 10s lifetime
   for (int i = 0; i < 5; ++i) {
     IPEndpoint remote{{127, 0, 0, 1}, static_cast<uint16_t>(1000 + i)};

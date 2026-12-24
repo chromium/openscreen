@@ -31,8 +31,8 @@
 #include "platform/api/network_interface.h"
 #include "platform/api/task_runner.h"
 #include "platform/base/error.h"
-#include "platform/impl/socket_address_posix.h"
-#include "platform/impl/udp_socket_reader_posix.h"
+#include "platform/impl/socket_address.h"
+#include "platform/impl/udp_socket_reader.h"
 #include "util/osp_logging.h"
 
 namespace openscreen {
@@ -71,7 +71,7 @@ UdpSocketPosix::UdpSocketPosix(TaskRunner& task_runner,
                                Client* client,
                                SocketHandle handle,
                                const IPEndpoint& local_endpoint,
-                               PlatformClientPosix* platform_client)
+                               PlatformClientImpl* platform_client)
     : task_runner_(task_runner),
       client_(client),
       handle_(handle),
@@ -554,7 +554,7 @@ void UdpSocketPosix::ReceiveMessage() {
 }
 
 bool UdpSocketPosix::SendSingleMessage(ByteView data,
-                                       const SocketAddressPosix& dest_address) {
+                                       const SocketAddress& dest_address) {
   struct iovec iov = ToIovec(data);
   struct msghdr msg = {};
   msg.msg_name = const_cast<struct sockaddr*>(dest_address.address());
@@ -585,7 +585,7 @@ void UdpSocketPosix::SendMessage(ByteView data, const IPEndpoint& dest) {
     return;
   }
 
-  const SocketAddressPosix dest_address(dest);
+  const SocketAddress dest_address(dest);
   SendSingleMessage(data, dest_address);
 }
 
@@ -643,7 +643,7 @@ GsoRun ComputeGsoRun(std::span<const ByteView> messages) {
 UdpSocketPosix::GsoResult UdpSocketPosix::TrySendMessagesGso(
     std::span<const ByteView> messages,
     size_t total_bytes,
-    const SocketAddressPosix& dest_address) {
+    const SocketAddress& dest_address) {
   OSP_CHECK_GE(messages.size(), 2u);
   OSP_CHECK_LE(messages.size(), kMaxGsoSegments);
   const size_t segment_size = messages[0].size();
@@ -700,7 +700,7 @@ UdpSocketPosix::GsoResult UdpSocketPosix::TrySendMessagesGso(
 }
 
 bool UdpSocketPosix::SendMessagesMmsg(std::span<const ByteView> messages,
-                                      const SocketAddressPosix& dest_address) {
+                                      const SocketAddress& dest_address) {
   if (messages.size() == 1) {
     return SendSingleMessage(messages[0], dest_address);
   }
@@ -765,7 +765,7 @@ bool UdpSocketPosix::SendMessagesMmsg(std::span<const ByteView> messages,
 }
 
 void UdpSocketPosix::SendMessagesGso(std::span<const ByteView> messages,
-                                     const SocketAddressPosix& dest_address) {
+                                     const SocketAddress& dest_address) {
   size_t offset = 0;
   while (offset < messages.size()) {
     const GsoRun run = ComputeGsoRun(messages.subspan(offset));
@@ -817,7 +817,7 @@ void UdpSocketPosix::SendMessages(std::span<const ByteView> messages,
 #if ENABLE_UDP_GSO
   // Note: Consider introducing a MessageQueue or similar helper object in the
   // future to encapsulate pending message state across the batched send paths.
-  const SocketAddressPosix dest_address(dest);
+  const SocketAddress dest_address(dest);
   if (!gso_supported_) {
     SendMessagesMmsg(messages, dest_address);
     return;
@@ -950,14 +950,14 @@ void UdpSocketPosix::Close() {
     return;
   }
 
-  // Notify the UdpSocketReaderPosix that the socket handle is about to be
+  // Notify the UdpSocketReader that the socket handle is about to be
   // closed.
   if (platform_client_) {
     platform_client_->udp_socket_reader()->OnDestroy(this);
   }
 
   // It's now safe to close the socket, since no other thread (e.g., from
-  // UdpSocketReaderPosix) should be inside ReceiveMessage() at this point.
+  // UdpSocketReader) should be inside ReceiveMessage() at this point.
   close(handle_.fd);
   handle_.fd = -1;
 }

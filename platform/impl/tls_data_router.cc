@@ -2,31 +2,30 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include "platform/impl/tls_data_router_posix.h"
+#include "platform/impl/tls_data_router.h"
 
 #include <memory>
 #include <utility>
 
 #include "platform/impl/socket_handle_waiter.h"
 #include "platform/impl/stream_socket_posix.h"
-#include "platform/impl/tls_connection_posix.h"
+#include "platform/impl/tls_connection.h"
 #include "util/osp_logging.h"
 #include "util/std_util.h"
 
 namespace openscreen {
 
-TlsDataRouterPosix::SocketObserver::~SocketObserver() = default;
+TlsDataRouter::SocketObserver::~SocketObserver() = default;
 
-TlsDataRouterPosix::TlsDataRouterPosix(
-    SocketHandleWaiter* waiter,
-    std::function<Clock::time_point()> now_function)
+TlsDataRouter::TlsDataRouter(SocketHandleWaiter* waiter,
+                             std::function<Clock::time_point()> now_function)
     : waiter_(waiter), now_function_(now_function) {}
 
-TlsDataRouterPosix::~TlsDataRouterPosix() {
+TlsDataRouter::~TlsDataRouter() {
   waiter_->UnsubscribeAll(this);
 }
 
-void TlsDataRouterPosix::RegisterConnection(TlsConnectionPosix* connection) {
+void TlsDataRouter::RegisterConnection(TlsConnectionImpl* connection) {
   {
     std::lock_guard<std::mutex> lock(connections_mutex_);
     OSP_DCHECK(!Contains(connections_, connection));
@@ -38,7 +37,7 @@ void TlsDataRouterPosix::RegisterConnection(TlsConnectionPosix* connection) {
                      SocketHandleWaiter::kReadWriteFlags);
 }
 
-void TlsDataRouterPosix::DeregisterConnection(TlsConnectionPosix* connection) {
+void TlsDataRouter::DeregisterConnection(TlsConnectionImpl* connection) {
   {
     std::lock_guard<std::mutex> lock(connections_mutex_);
     if (std::erase(connections_, connection) == 0) {
@@ -50,11 +49,11 @@ void TlsDataRouterPosix::DeregisterConnection(TlsConnectionPosix* connection) {
                             disable_locking_for_testing_);
 }
 
-void TlsDataRouterPosix::RegisterAcceptObserver(
-    std::unique_ptr<StreamSocketPosix> socket,
+void TlsDataRouter::RegisterAcceptObserver(
+    std::unique_ptr<StreamSocketImpl> socket,
     SocketObserver* observer) {
   OSP_CHECK(observer);
-  StreamSocketPosix* socket_ptr = socket.get();
+  StreamSocketImpl* socket_ptr = socket.get();
   {
     std::lock_guard<std::mutex> lock(accept_socket_mutex_);
     accept_stream_sockets_.push_back(std::move(socket));
@@ -66,8 +65,8 @@ void TlsDataRouterPosix::RegisterAcceptObserver(
                      SocketHandleWaiter::kReadWriteFlags);
 }
 
-void TlsDataRouterPosix::DeregisterAcceptObserver(SocketObserver* observer) {
-  std::vector<std::unique_ptr<StreamSocketPosix>> sockets_to_delete;
+void TlsDataRouter::DeregisterAcceptObserver(SocketObserver* observer) {
+  std::vector<std::unique_ptr<StreamSocketImpl>> sockets_to_delete;
   {
     std::lock_guard<std::mutex> lock(accept_socket_mutex_);
     for (auto it = accept_stream_sockets_.begin();
@@ -90,7 +89,7 @@ void TlsDataRouterPosix::DeregisterAcceptObserver(SocketObserver* observer) {
   }
 }
 
-void TlsDataRouterPosix::ProcessReadyHandle(
+void TlsDataRouter::ProcessReadyHandle(
     SocketHandleWaiter::SocketHandleRef handle,
     uint32_t flags) {
   if (flags & SocketHandleWaiter::Flags::kReadable) {
@@ -104,7 +103,7 @@ void TlsDataRouterPosix::ProcessReadyHandle(
   }
   {
     std::lock_guard<std::mutex> lock(connections_mutex_);
-    for (TlsConnectionPosix* connection : connections_) {
+    for (TlsConnectionImpl* connection : connections_) {
       if (connection->socket_handle() == handle) {
         if (flags & SocketHandleWaiter::Flags::kReadable) {
           connection->TryReceiveMessage();
@@ -118,11 +117,11 @@ void TlsDataRouterPosix::ProcessReadyHandle(
   }
 }
 
-bool TlsDataRouterPosix::HasPendingWrite(
+bool TlsDataRouter::HasPendingWrite(
     SocketHandleWaiter::SocketHandleRef handle) {
   {
     std::lock_guard<std::mutex> lock(connections_mutex_);
-    for (TlsConnectionPosix* connection : connections_) {
+    for (TlsConnectionImpl* connection : connections_) {
       if (connection->socket_handle() == handle) {
         return connection->HasPendingWrite();
       }
@@ -135,12 +134,12 @@ bool TlsDataRouterPosix::HasPendingWrite(
   return false;
 }
 
-bool TlsDataRouterPosix::HasTimedOut(Clock::time_point start_time,
-                                     Clock::duration timeout) {
+bool TlsDataRouter::HasTimedOut(Clock::time_point start_time,
+                                Clock::duration timeout) {
   return now_function_() - start_time > timeout;
 }
 
-bool TlsDataRouterPosix::IsSocketWatched(StreamSocketPosix* socket) const {
+bool TlsDataRouter::IsSocketWatched(StreamSocketImpl* socket) const {
   std::lock_guard<std::mutex> lock(accept_socket_mutex_);
   return accept_socket_mappings_.contains(socket);
 }

@@ -12,7 +12,7 @@
 
 #include "platform/base/error.h"
 #include "platform/base/ip_address.h"
-#include "platform/impl/socket_address_posix.h"
+#include "platform/impl/socket_address.h"
 #include "platform/impl/socket_handle_posix.h"
 #include "platform/impl/stream_socket.h"
 #include "util/weak_ptr.h"
@@ -23,7 +23,7 @@ class StreamSocketPosix : public StreamSocket {
  public:
   explicit StreamSocketPosix(IPAddress::Version version);
   explicit StreamSocketPosix(const IPEndpoint& local_endpoint);
-  StreamSocketPosix(SocketAddressPosix local_address,
+  StreamSocketPosix(SocketAddress local_address,
                     IPEndpoint remote_address,
                     int file_descriptor);
 
@@ -72,7 +72,7 @@ class StreamSocketPosix : public StreamSocket {
   // atomic's (trivially) copyable and moveable requirements.
   Error::Code last_error_code_ = Error::Code::kNone;
   IPAddress::Version version_;
-  std::optional<SocketAddressPosix> local_address_;
+  std::optional<SocketAddress> local_address_;
   std::optional<IPEndpoint> remote_address_;
 
   bool is_bound_ = false;

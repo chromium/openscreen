@@ -33,7 +33,7 @@ StreamSocketPosix::StreamSocketPosix(const IPEndpoint& local_endpoint)
     : version_(local_endpoint.address.version()),
       local_address_(local_endpoint) {}
 
-StreamSocketPosix::StreamSocketPosix(SocketAddressPosix local_address,
+StreamSocketPosix::StreamSocketPosix(SocketAddress local_address,
                                      IPEndpoint remote_address,
                                      int file_descriptor)
     : handle_(file_descriptor),
@@ -76,7 +76,7 @@ ErrorOr<std::unique_ptr<StreamSocket>> StreamSocketPosix::Accept() {
 
   // We copy our address to new_remote_address since it should be in the same
   // family. The accept call will overwrite it.
-  SocketAddressPosix new_remote_address = local_address_.value();
+  SocketAddress new_remote_address = local_address_.value();
   socklen_t remote_address_size = new_remote_address.size();
   const int new_file_descriptor =
       accept(handle_.fd, new_remote_address.address(), &remote_address_size);
@@ -143,7 +143,7 @@ Error StreamSocketPosix::Connect(const IPEndpoint& remote_endpoint) {
     return ReportSocketClosedError();
   }
 
-  SocketAddressPosix address(remote_endpoint);
+  SocketAddress address(remote_endpoint);
   int ret = connect(handle_.fd, address.address(), address.size());
   if (ret != 0 && errno != EINPROGRESS) {
     return CloseOnError(

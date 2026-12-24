@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include "platform/impl/socket_address_posix.h"
+#include "platform/impl/socket_address.h"
 
 #include <algorithm>
 #include <vector>
@@ -11,7 +11,7 @@
 
 namespace openscreen {
 
-SocketAddressPosix::SocketAddressPosix(const struct sockaddr& address) {
+SocketAddress::SocketAddress(const struct sockaddr& address) {
   if (address.sa_family == AF_INET) {
     std::copy_n(reinterpret_cast<const uint8_t*>(&address),
                 sizeof(struct sockaddr_in),
@@ -28,8 +28,7 @@ SocketAddressPosix::SocketAddressPosix(const struct sockaddr& address) {
   }
 }
 
-SocketAddressPosix::SocketAddressPosix(const IPEndpoint& endpoint)
-    : endpoint_(endpoint) {
+SocketAddress::SocketAddress(const IPEndpoint& endpoint) : endpoint_(endpoint) {
   if (endpoint.address.IsV4()) {
     internal_address_.v4 = ToSockAddrIn(endpoint);
   } else {
@@ -37,7 +36,7 @@ SocketAddressPosix::SocketAddressPosix(const IPEndpoint& endpoint)
   }
 }
 
-struct sockaddr* SocketAddressPosix::address() {
+struct sockaddr* SocketAddress::address() {
   switch (version()) {
     case IPAddress::Version::kV4:
       return reinterpret_cast<struct sockaddr*>(&internal_address_.v4);
@@ -48,7 +47,7 @@ struct sockaddr* SocketAddressPosix::address() {
   }
 }
 
-const struct sockaddr* SocketAddressPosix::address() const {
+const struct sockaddr* SocketAddress::address() const {
   switch (version()) {
     case IPAddress::Version::kV4:
       return reinterpret_cast<const struct sockaddr*>(&internal_address_.v4);
@@ -59,7 +58,7 @@ const struct sockaddr* SocketAddressPosix::address() const {
   }
 }
 
-socklen_t SocketAddressPosix::size() const {
+socklen_t SocketAddress::size() const {
   switch (version()) {
     case IPAddress::Version::kV4:
       return sizeof(struct sockaddr_in);
@@ -70,11 +69,11 @@ socklen_t SocketAddressPosix::size() const {
   }
 }
 
-void SocketAddressPosix::RecomputeEndpoint() {
+void SocketAddress::RecomputeEndpoint() {
   RecomputeEndpoint(endpoint_.address.version());
 }
 
-void SocketAddressPosix::RecomputeEndpoint(IPAddress::Version version) {
+void SocketAddress::RecomputeEndpoint(IPAddress::Version version) {
   switch (version) {
     case IPAddress::Version::kV4:
       endpoint_.address = GetIPAddressFromSockAddr(internal_address_.v4);

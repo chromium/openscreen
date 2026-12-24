@@ -231,7 +231,7 @@ TEST(UdpSocketPosixTest, SetDscpFailureKeepsSocketOpen) {
   testing::StrictMock<FakeUdpSocket::MockClient> client;
 
   // setsockopt() fails with ENOTSOCK on a file descriptor that is not a
-  // socket. No PlatformClientPosix is passed, so no reader polls `fd`.
+  // socket. No PlatformClientImpl is passed, so no reader polls `fd`.
   const int fd = open("/dev/null", O_RDONLY);
   ASSERT_GE(fd, 0);
   UdpSocketPosix socket(task_runner, &client, SocketHandle(fd),

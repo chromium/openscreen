@@ -2,17 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include "platform/impl/tls_connection_factory_posix.h"
+#include "platform/impl/tls_connection_factory.h"
 
-#include <errno.h>
-#include <fcntl.h>
-#include <netinet/in.h>
-#include <netinet/ip.h>
 #include <openssl/ssl.h>
-#include <sys/ioctl.h>
-#include <sys/socket.h>
-#include <sys/types.h>
-#include <unistd.h>
 
 #include <cstring>
 #include <utility>
@@ -24,7 +16,8 @@
 #include "platform/base/tls_credentials.h"
 #include "platform/base/tls_listen_options.h"
 #include "platform/impl/stream_socket.h"
-#include "platform/impl/tls_connection_posix.h"
+#include "platform/impl/stream_socket_posix.h"
+#include "platform/impl/tls_connection.h"
 #include "util/crypto/certificate_utils.h"
 #include "util/crypto/openssl_util.h"
 #include "util/osp_logging.h"
@@ -51,20 +44,20 @@ std::unique_ptr<TlsConnectionFactory> TlsConnectionFactory::CreateFactory(
     Client& client,
     TaskRunner& task_runner) {
   return std::unique_ptr<TlsConnectionFactory>(
-      new TlsConnectionFactoryPosix(client, task_runner));
+      new TlsConnectionFactoryImpl(client, task_runner));
 }
 
-TlsConnectionFactoryPosix::TlsConnectionFactoryPosix(
+TlsConnectionFactoryImpl::TlsConnectionFactoryImpl(
     Client& client,
     TaskRunner& task_runner,
-    PlatformClientPosix* platform_client,
+    PlatformClientImpl* platform_client,
     ClockNowFunctionPtr now_function)
     : client_(client),
       task_runner_(task_runner),
       platform_client_(platform_client),
       now_function_(now_function) {}
 
-TlsConnectionFactoryPosix::~TlsConnectionFactoryPosix() {
+TlsConnectionFactoryImpl::~TlsConnectionFactoryImpl() {
   OSP_CHECK(task_runner_->IsRunningOnTaskRunner());
   if (platform_client_) {
     platform_client_->tls_data_router()->DeregisterAcceptObserver(this);
@@ -73,14 +66,14 @@ TlsConnectionFactoryPosix::~TlsConnectionFactoryPosix() {
 
 // TODO(issuetracker.google.com/281741213): Add support for resuming sessions.
 // TODO(issuetracker.google.com/281741213): Integrate with Auth.
-void TlsConnectionFactoryPosix::Connect(const IPEndpoint& remote_address,
-                                        const TlsConnectOptions& options) {
+void TlsConnectionFactoryImpl::Connect(const IPEndpoint& remote_address,
+                                       const TlsConnectOptions& options) {
   OSP_CHECK(task_runner_->IsRunningOnTaskRunner());
-  TRACE_SCOPED1(TraceCategory::kSsl, "TlsConnectionFactoryPosix::Connect",
+  TRACE_SCOPED1(TraceCategory::kSsl, "TlsConnectionFactoryImpl::Connect",
                 "remote_address", remote_address.ToString());
   IPAddress::Version version = remote_address.address.version();
-  std::unique_ptr<TlsConnectionPosix> connection(
-      new TlsConnectionPosix(version, *task_runner_));
+  std::unique_ptr<TlsConnectionImpl> connection(
+      new TlsConnectionImpl(version, *task_runner_));
   Error connect_error = connection->socket_->Connect(remote_address);
   if (!connect_error.ok()) {
     TRACE_SET_RESULT(connect_error);
@@ -105,7 +98,7 @@ void TlsConnectionFactoryPosix::Connect(const IPEndpoint& remote_address,
   Connect(std::move(connection));
 }
 
-void TlsConnectionFactoryPosix::SetListenCredentials(
+void TlsConnectionFactoryImpl::SetListenCredentials(
     const TlsCredentials& credentials) {
   OSP_CHECK(task_runner_->IsRunningOnTaskRunner());
   EnsureInitialized();
@@ -127,13 +120,13 @@ void TlsConnectionFactoryPosix::SetListenCredentials(
   listen_credentials_set_ = true;
 }
 
-void TlsConnectionFactoryPosix::Listen(const IPEndpoint& local_address,
-                                       const TlsListenOptions& options) {
+void TlsConnectionFactoryImpl::Listen(const IPEndpoint& local_address,
+                                      const TlsListenOptions& options) {
   OSP_CHECK(task_runner_->IsRunningOnTaskRunner());
   // Credentials must be set before Listen() is called.
   OSP_CHECK(listen_credentials_set_);
 
-  auto socket = std::make_unique<StreamSocketPosix>(local_address);
+  auto socket = std::make_unique<StreamSocketImpl>(local_address);
   socket->Bind();
   socket->Listen(options.backlog_size);
   if (socket->state() == TcpSocketState::kClosed) {
@@ -149,7 +142,7 @@ void TlsConnectionFactoryPosix::Listen(const IPEndpoint& local_address,
   }
 }
 
-void TlsConnectionFactoryPosix::OnConnectionPending(StreamSocketPosix* socket) {
+void TlsConnectionFactoryImpl::OnConnectionPending(StreamSocketImpl* socket) {
   task_runner_->PostTask([connection_factory_weak_ptr =
                               weak_factory_.GetWeakPtr(),
                           socket_weak_ptr = socket->GetWeakPtr()] {
@@ -175,14 +168,14 @@ void TlsConnectionFactoryPosix::OnConnectionPending(StreamSocketPosix* socket) {
   });
 }
 
-void TlsConnectionFactoryPosix::OnSocketAccepted(
+void TlsConnectionFactoryImpl::OnSocketAccepted(
     std::unique_ptr<StreamSocket> socket) {
   OSP_CHECK(task_runner_->IsRunningOnTaskRunner());
 
   TRACE_SCOPED(TraceCategory::kSsl,
-               "TlsConnectionFactoryPosix::OnSocketAccepted");
-  std::unique_ptr<TlsConnectionPosix> connection(
-      new TlsConnectionPosix(std::move(socket), *task_runner_));
+               "TlsConnectionFactoryImpl::OnSocketAccepted");
+  std::unique_ptr<TlsConnectionImpl> connection(
+      new TlsConnectionImpl(std::move(socket), *task_runner_));
 
   if (!ConfigureSsl(connection.get())) {
     return;
@@ -191,7 +184,7 @@ void TlsConnectionFactoryPosix::OnSocketAccepted(
   Accept(std::move(connection));
 }
 
-bool TlsConnectionFactoryPosix::ConfigureSsl(TlsConnectionPosix* connection) {
+bool TlsConnectionFactoryImpl::ConfigureSsl(TlsConnectionImpl* connection) {
   ErrorOr<bssl::UniquePtr<SSL>> connection_result = GetSslConnection();
   if (connection_result.is_error()) {
     DispatchError(connection_result.error());
@@ -210,7 +203,7 @@ bool TlsConnectionFactoryPosix::ConfigureSsl(TlsConnectionPosix* connection) {
   return true;
 }
 
-ErrorOr<bssl::UniquePtr<SSL>> TlsConnectionFactoryPosix::GetSslConnection() {
+ErrorOr<bssl::UniquePtr<SSL>> TlsConnectionFactoryImpl::GetSslConnection() {
   EnsureInitialized();
   if (!ssl_context_.get()) {
     return Error::Code::kFatalSSLError;
@@ -224,11 +217,11 @@ ErrorOr<bssl::UniquePtr<SSL>> TlsConnectionFactoryPosix::GetSslConnection() {
   return bssl::UniquePtr<SSL>(ssl);
 }
 
-void TlsConnectionFactoryPosix::EnsureInitialized() {
+void TlsConnectionFactoryImpl::EnsureInitialized() {
   std::call_once(init_instance_flag_, [this]() { this->Initialize(); });
 }
 
-void TlsConnectionFactoryPosix::Initialize() {
+void TlsConnectionFactoryImpl::Initialize() {
   EnsureOpenSSLInit();
   SSL_CTX* context = SSL_CTX_new(TLS_method());
   if (context == nullptr) {
@@ -244,8 +237,8 @@ void TlsConnectionFactoryPosix::Initialize() {
   ssl_context_.reset(context);
 }
 
-void TlsConnectionFactoryPosix::Connect(
-    std::unique_ptr<TlsConnectionPosix> connection) {
+void TlsConnectionFactoryImpl::Connect(
+    std::unique_ptr<TlsConnectionImpl> connection) {
   if (connection->socket_->state() == TcpSocketState::kClosed) {
     return;
   }
@@ -300,8 +293,8 @@ void TlsConnectionFactoryPosix::Connect(
   });
 }
 
-void TlsConnectionFactoryPosix::Accept(
-    std::unique_ptr<TlsConnectionPosix> connection) {
+void TlsConnectionFactoryImpl::Accept(
+    std::unique_ptr<TlsConnectionImpl> connection) {
   if (connection->socket_->state() == TcpSocketState::kClosed) {
     return;
   }
@@ -344,7 +337,7 @@ void TlsConnectionFactoryPosix::Accept(
   });
 }
 
-bool TlsConnectionFactoryPosix::LookupAndSetupSession(
+bool TlsConnectionFactoryImpl::LookupAndSetupSession(
     const IPEndpoint& remote_address,
     SSL* ssl) {
   auto it = sessions_.find(remote_address);
@@ -360,7 +353,7 @@ bool TlsConnectionFactoryPosix::LookupAndSetupSession(
   return true;
 }
 
-void TlsConnectionFactoryPosix::SaveSession(
+void TlsConnectionFactoryImpl::SaveSession(
     const IPEndpoint& remote,
     bssl::UniquePtr<SSL_SESSION> session) {
   Clock::time_point absolute_expiry =
@@ -384,7 +377,7 @@ void TlsConnectionFactoryPosix::SaveSession(
   }
 }
 
-void TlsConnectionFactoryPosix::CleanupExpired() {
+void TlsConnectionFactoryImpl::CleanupExpired() {
   const auto now = now_function_();
   for (auto it = sessions_.begin(); it != sessions_.end();) {
     if (now >= it->second.absolute_expiry) {
@@ -395,7 +388,7 @@ void TlsConnectionFactoryPosix::CleanupExpired() {
   }
 }
 
-void TlsConnectionFactoryPosix::DispatchConnectionFailed(
+void TlsConnectionFactoryImpl::DispatchConnectionFailed(
     const IPEndpoint& remote_endpoint) {
   task_runner_->PostTask(
       [weak_this = weak_factory_.GetWeakPtr(), remote = remote_endpoint] {
@@ -405,7 +398,7 @@ void TlsConnectionFactoryPosix::DispatchConnectionFailed(
       });
 }
 
-void TlsConnectionFactoryPosix::DispatchError(Error error) {
+void TlsConnectionFactoryImpl::DispatchError(Error error) {
   task_runner_->PostTask([weak_this = weak_factory_.GetWeakPtr(),
                           moved_error = std::move(error)]() mutable {
     if (auto* self = weak_this.get()) {

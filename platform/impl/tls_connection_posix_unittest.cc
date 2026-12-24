@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include "platform/impl/tls_connection_posix.h"
+#include "platform/impl/tls_connection.h"
 
 #include <fcntl.h>
 #include <openssl/ssl.h>
@@ -23,7 +23,7 @@
 #include "platform/api/time.h"
 #include "platform/base/error.h"
 #include "platform/base/ip_address.h"
-#include "platform/impl/socket_address_posix.h"
+#include "platform/impl/socket_address.h"
 #include "platform/impl/stream_socket_posix.h"
 #include "platform/impl/task_runner.h"
 #include "platform/impl/tls_write_buffer.h"
@@ -74,12 +74,12 @@ class ScopedFd {
   int fd_ = -1;
 };
 
-class TestTlsConnection final : public TlsConnectionPosix {
+class TestTlsConnection final : public TlsConnectionImpl {
  public:
   TestTlsConnection(std::unique_ptr<StreamSocket> socket,
                     TaskRunner& task_runner,
                     bssl::UniquePtr<SSL> ssl)
-      : TlsConnectionPosix(std::move(socket), task_runner, std::move(ssl)) {}
+      : TlsConnectionImpl(std::move(socket), task_runner, std::move(ssl)) {}
 };
 
 class MockTlsConnectionClient : public TlsConnection::Client {
@@ -197,8 +197,7 @@ ConnectedTlsPair CreateConnectedTlsPair() {
 
   const IPEndpoint kLoopbackEndpoint{IPAddress::kV4LoopbackAddress(), 12345};
   pair.client_socket = std::make_unique<StreamSocketPosix>(
-      SocketAddressPosix(kLoopbackEndpoint), kLoopbackEndpoint,
-      client_fd.release());
+      SocketAddress(kLoopbackEndpoint), kLoopbackEndpoint, client_fd.release());
   return pair;
 }
 
