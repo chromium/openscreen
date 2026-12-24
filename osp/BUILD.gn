@@ -44,6 +44,7 @@ if (!is_win) {
         crate_root = "unittests/lib.rs"
         sources = [
           "unittests/codec.rs",
+          "unittests/ffi_convert.rs",
           "unittests/lib.rs",
           "unittests/messages.rs",
           "unittests/negotiation.rs",
@@ -52,6 +53,7 @@ if (!is_win) {
         ]
         deps = [
           ":osp",
+          "impl:ffi",
           "//testing/rust_gtest_interop",
         ]
       }

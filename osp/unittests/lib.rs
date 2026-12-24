@@ -5,6 +5,7 @@
 //! Unit tests for the `osp` crate, run inside `openscreen_unittests`.
 
 mod codec;
+mod ffi_convert;
 mod messages;
 mod negotiation;
 mod session;

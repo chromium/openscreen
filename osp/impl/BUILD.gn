@@ -1,0 +1,21 @@
+# Copyright 2026 The Chromium Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/config/rust.gni")
+import("../../gni/openscreen.gni")
+
+if (!is_win && enable_rust) {
+  openscreen_rust_static_library("ffi") {
+    visibility = [ "../*" ]
+    crate_name = "osp_ffi"
+    crate_root = "ffi.rs"
+    allow_unsafe = true
+    sources = [
+      "convert.rs",
+      crate_root,
+    ]
+    cxx_bindings = [ crate_root ]
+    deps = [ "..:osp" ]
+  }
+}
