@@ -131,6 +131,7 @@ inline constexpr char kMessageKeyFriendlyName[] = "friendlyName";
 // JSON message key strings specific to eureka_info messages.
 inline constexpr char kMessageKeyEurekaInfoRequestId[] = "request_id";
 inline constexpr char kMessageKeyData[] = "data";
+inline constexpr char kMessageKeyTosAccepted[] = "tos_accepted";
 inline constexpr char kMessageKeyDeviceInfo[] = "device_info";
 inline constexpr char kMessageKeyManufacturer[] = "manufacturer";
 inline constexpr char kMessageKeyProductName[] = "product_name";
@@ -211,8 +212,11 @@ enum class CastMessageType {
   // Input event messages.
   kInput = 28,
 
+  // Reply with device information on the discovery namespace.
+  kDeviceInfo = 29,
+
   // Max value should be updated to the highest value of the enum.
-  kMaxValue = kInput,
+  kMaxValue = kDeviceInfo,
 };
 
 enum class AppAvailabilityResult {

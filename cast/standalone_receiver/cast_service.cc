@@ -73,22 +73,29 @@ CastService::CastService(CastService::Configuration config)
   connection_factory_->SetListenCredentials(credentials_.tls_credentials);
   connection_factory_->Listen(local_endpoint_, kDefaultListenOptions);
 
+  ReceiverInfo info;
+  info.port = local_endpoint_.port;
+  if (config.interface.HasHardwareAddress()) {
+    info.unique_id = HexEncode(config.interface.hardware_address.data(),
+                               config.interface.hardware_address.size());
+  } else {
+    OSP_LOG_WARN << "Hardware address for interface " << config.interface.name
+                 << " is empty. Generating a random unique_id.";
+    std::array<uint8_t, kCastUniqueIdLength> random_bytes;
+    GenerateRandomBytes(random_bytes);
+    info.unique_id = HexEncode(random_bytes);
+  }
+  info.friendly_name = config.friendly_name;
+  info.model_name = config.model_name;
+  info.capabilities = kHasVideoOutput | kHasAudioOutput;
+  agent_.SetReceiverInfo(info);
+
+  OSP_LOG_INFO << "CastService listening on " << local_endpoint_
+               << " (friendly_name=\"" << info.friendly_name
+               << "\", unique_id=" << info.unique_id << ", discovery="
+               << (discovery_publisher_ ? "enabled" : "disabled") << ")";
+
   if (discovery_publisher_) {
-    ReceiverInfo info;
-    info.port = local_endpoint_.port;
-    if (config.interface.HasHardwareAddress()) {
-      info.unique_id = HexEncode(config.interface.hardware_address.data(),
-                                 config.interface.hardware_address.size());
-    } else {
-      OSP_LOG_WARN << "Hardware address for interface " << config.interface.name
-                   << " is empty. Generating a random unique_id.";
-      std::array<uint8_t, kCastUniqueIdLength> random_bytes;
-      GenerateRandomBytes(random_bytes);
-      info.unique_id = HexEncode(random_bytes);
-    }
-    info.friendly_name = config.friendly_name;
-    info.model_name = config.model_name;
-    info.capabilities = kHasVideoOutput | kHasAudioOutput;
     const Error error = discovery_publisher_->Register(info);
     if (!error.ok()) {
       OnFatalError(error);

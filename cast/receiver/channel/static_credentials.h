@@ -43,6 +43,10 @@ class StaticCredentialsProvider final
 struct GeneratedCredentials {
   std::unique_ptr<StaticCredentialsProvider> provider;
   TlsCredentials tls_credentials;
+
+  // The last certificate of the device certificate chain, DER-encoded. This is
+  // only a root certificate if the chain passed to GenerateCredentials() ends
+  // with one. See GenerateCredentials() below.
   std::vector<uint8_t> root_cert_der;
 };
 
@@ -51,8 +55,25 @@ struct GeneratedCredentials {
 void GenerateDeveloperCredentialsToFile();
 
 // Generates a valid set of credentials for use with cast sockets/TLS.
-// Both the private key and server certificate paths are required, except
-// in testing where they can be omitted.
+// `server_certificate_path` may contain either a single self-signed root CA
+// certificate (matching `private_key_path`) or a PEM device certificate chain
+// (`[leaf, intermediates...]`) whose leaf certificate matches
+// `private_key_path`.
+//
+// For a single root CA certificate, a new intermediate and device certificate
+// named `device_certificate_id` are generated, and `root_cert_der` is that
+// root.
+//
+// For a device certificate chain, the certificates are used as given and
+// `device_certificate_id` is ignored. A chain given in the opposite order
+// (leaf last) is reversed. `root_cert_der` is the last certificate in the
+// chain after any reordering, so it is an intermediate rather than a root if
+// the file does not include the root. Callers that use `root_cert_der` as a
+// trust anchor must include the root in the file.
+//
+// Returns an error if any certificate in the file is malformed, if the
+// private key matches neither the first nor the last certificate, or if the
+// matched leaf certificate in a device chain is a CA certificate.
 ErrorOr<GeneratedCredentials> GenerateCredentials(
     const std::string& device_certificate_id,
     const std::string& private_key_path,

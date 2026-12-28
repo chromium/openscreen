@@ -169,7 +169,7 @@ std::string ToString(const CastMessage& message) {
   return ss.str();
 }
 
-constexpr EnumNameTable<CastMessageType, 29> kCastMessageTypeNames{
+constexpr EnumNameTable<CastMessageType, 30> kCastMessageTypeNames{
     {{"UNKNOWN", CastMessageType::kUnknown},
      {"PING", CastMessageType::kPing},
      {"PONG", CastMessageType::kPong},
@@ -198,7 +198,8 @@ constexpr EnumNameTable<CastMessageType, 29> kCastMessageTypeNames{
      {"PRESENTATION", CastMessageType::kPresentation},
      {"GET_DEVICE_INFO", CastMessageType::kGetDeviceInfo},
      {"eureka_info", CastMessageType::kEurekaInfo},
-     {"INPUT", CastMessageType::kInput}}};
+     {"INPUT", CastMessageType::kInput},
+     {"DEVICE_INFO", CastMessageType::kDeviceInfo}}};
 
 const char* CastMessageTypeToString(CastMessageType type) {
   return GetEnumName(kCastMessageTypeNames, type).value("OTHER");

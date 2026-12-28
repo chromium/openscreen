@@ -18,6 +18,8 @@
 #include "platform/api/task_runner.h"
 #include "platform/base/byte_span.h"
 #include "util/osp_logging.h"
+#include "util/std_util.h"
+#include "util/string_util.h"
 
 #if !defined(BUILD_WITH_CHROMIUM)
 #include "platform/api/web_transport.h"
@@ -28,6 +30,18 @@ namespace openscreen::cast {
 namespace {
 constexpr char kMirroringDisplayName[] = "Chrome Mirroring";
 constexpr char kRemotingRpcNamespace[] = "urn:x-cast:com.google.cast.remoting";
+
+// One of the Cast Remote Display app IDs listed in
+// cast/common/public/cast_streaming_app_ids.cc.
+constexpr char kCastRemoteDisplayAppId[] = "C01EB1F7";
+
+std::vector<std::string> GetStandaloneMirroringAppIds() {
+  std::vector<std::string> app_ids = GetCastStreamingAppIds();
+  app_ids.push_back(GetAndroidMirroringAudioVideoAppId());
+  app_ids.push_back(GetAndroidMirroringAudioOnlyAppId());
+  app_ids.push_back(kCastRemoteDisplayAppId);
+  return app_ids;
+}
 }  // namespace
 
 MirroringApplication::MirroringApplication(TaskRunner& task_runner,
@@ -38,7 +52,7 @@ MirroringApplication::MirroringApplication(TaskRunner& task_runner,
                                            bool enable_data_channels)
     : task_runner_(task_runner),
       interface_address_(interface_address),
-      app_ids_(GetCastStreamingAppIds()),
+      app_ids_(GetStandaloneMirroringAppIds()),
       agent_(agent),
       enable_dscp_(enable_dscp),
       enable_input_events_(enable_input_events),
@@ -58,16 +72,23 @@ const std::vector<std::string>& MirroringApplication::GetAppIds() const {
 bool MirroringApplication::Launch(const std::string& app_id,
                                   const json::Value& app_params,
                                   MessagePort* message_port) {
-  if (!IsCastStreamingAppId(app_id) || !message_port || current_session_) {
+  const bool is_supported_app_id =
+      ContainsIf(app_ids_, [&app_id](const std::string& supported_app_id) {
+        return EqualsIgnoreCase(supported_app_id, app_id);
+      });
+  if (!is_supported_app_id || !message_port || current_session_) {
     return false;
   }
 
 #if BUILDFLAG(IS_APPLE) || BUILDFLAG(IS_LINUX)
   wake_lock_ = ScopedWakeLock::Create(*task_runner_);
 #endif  // BUILDFLAG(IS_APPLE) || BUILDFLAG(IS_LINUX)
-  environment_ = std::make_unique<Environment>(
-      &Clock::now, *task_runner_,
-      IPEndpoint{interface_address_, kDefaultCastStreamingPort});
+  const IPEndpoint streaming_endpoint{interface_address_,
+                                      kDefaultCastStreamingPort};
+  OSP_LOG_INFO << "Launching MirroringApplication for app_id=" << app_id
+               << " on UDP " << streaming_endpoint;
+  environment_ = std::make_unique<Environment>(&Clock::now, *task_runner_,
+                                               streaming_endpoint);
 #if defined(CAST_STANDALONE_RECEIVER_HAVE_EXTERNAL_LIBS)
   controller_ = std::make_unique<StreamingPlaybackController>(
       *task_runner_, this, enable_input_events_);
@@ -118,6 +139,7 @@ std::vector<std::string> MirroringApplication::GetSupportedNamespaces() {
 
 void MirroringApplication::Stop() {
   if (current_session_) {
+    OSP_LOG_INFO << "Stopping MirroringApplication session.";
     for (auto const& [ns, handler] : custom_message_handlers_) {
       current_session_->SetCustomMessageHandler(ns, nullptr);
     }

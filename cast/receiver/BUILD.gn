@@ -80,6 +80,7 @@ openscreen_source_set("unittests") {
   sources = [
     "application_agent_unittest.cc",
     "channel/device_auth_namespace_handler_unittest.cc",
+    "channel/static_credentials_unittest.cc",
   ]
 
   deps = [

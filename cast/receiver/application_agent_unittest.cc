@@ -63,6 +63,17 @@ class TestCredentialsProvider final
   StaticCredentialsProvider creds_;
 };
 
+// Returns the receiver info reported in device info replies.
+ReceiverInfo MakeTestReceiverInfo() {
+  ReceiverInfo info;
+  info.port = 8009;
+  info.unique_id = "0123456789ab";
+  info.friendly_name = "OpenScreen-E2E-Receiver";
+  info.model_name = "OpenScreen Standalone";
+  info.capabilities = kHasVideoOutput | kHasAudioOutput;
+  return info;
+}
+
 CastMessage TestAuthChallengeMessage() {
   CastMessage message;
   const auto result = message.ParseFromString(
@@ -441,6 +452,163 @@ TEST_F(ApplicationAgentTest, HandlesGetStatus) {
         "type":"GET_STATUS"
       })"));
   ASSERT_TRUE(result.ok()) << result;
+}
+
+TEST_F(ApplicationAgentTest, HandlesGetDeviceInfo) {
+  agent()->SetReceiverInfo(MakeTestReceiverInfo());
+
+  EXPECT_CALL(*sender_inbound(), OnMessage(_, _))
+      .WillOnce([&](CastSocket*, CastMessage message) {
+        constexpr char kExpectedJson[] = R"({
+          "controlNotifications":1,
+          "deviceCapabilities":6149,
+          "deviceId":"0123456789ab",
+          "deviceModel":"OpenScreen Standalone",
+          "friendlyName":"OpenScreen-E2E-Receiver",
+          "requestId":3,
+          "type":"DEVICE_INFO"
+        })";
+        const json::Value payload =
+            ValidateAndParseMessage(message, kPlatformReceiverId,
+                                    kPlatformSenderId, kDiscoveryNamespace);
+        EXPECT_EQ(json::Parse(kExpectedJson).value(), payload);
+      });
+  auto result = sender_outbound()->Send(MakeCastMessage(
+      kPlatformSenderId, kPlatformReceiverId, kDiscoveryNamespace, R"({
+        "requestId":3,
+        "type":"GET_DEVICE_INFO"
+      })"));
+  ASSERT_TRUE(result.ok()) << result;
+}
+
+TEST_F(ApplicationAgentTest, HandlesEurekaInfo) {
+  agent()->SetReceiverInfo(MakeTestReceiverInfo());
+
+  EXPECT_CALL(*sender_inbound(), OnMessage(_, _))
+      .WillOnce([&](CastSocket*, CastMessage message) {
+        constexpr char kExpectedJson[] = R"({
+          "data":{
+            "build_info":{
+              "build_type":2,
+              "cast_build_revision":"1.0",
+              "system_build_number":"BUILD_NUMBER"
+            },
+            "device_info":{
+              "manufacturer":"google",
+              "product_name":"OpenScreen Standalone",
+              "ssdp_udn":"0123456789ab"
+            },
+            "name":"OpenScreen-E2E-Receiver",
+            "tos_accepted":true,
+            "version":12
+          },
+          "request_id":3,
+          "response_code":200,
+          "response_string":"OK",
+          "type":"eureka_info"
+        })";
+        const json::Value payload = ValidateAndParseMessage(
+            message, kPlatformReceiverId, kPlatformSenderId, kSetupNamespace);
+        EXPECT_EQ(json::Parse(kExpectedJson).value(), payload);
+      });
+  auto result = sender_outbound()->Send(MakeCastMessage(
+      kPlatformSenderId, kPlatformReceiverId, kSetupNamespace, R"({
+        "request_id":3,
+        "type":"eureka_info"
+      })"));
+  ASSERT_TRUE(result.ok()) << result;
+}
+
+TEST_F(ApplicationAgentTest, IgnoresMessagesWithNonStringPayloadType) {
+  EXPECT_CALL(*sender_inbound(), OnMessage(_, _)).Times(0);
+
+  CastMessage message;
+  message.set_protocol_version(kDefaultOutgoingMessageVersion);
+  message.set_source_id(kPlatformSenderId);
+  message.set_destination_id(kPlatformReceiverId);
+  message.set_namespace_(kReceiverNamespace);
+  message.set_payload_type(proto::CastMessage_PayloadType_BINARY);
+  message.set_payload_binary(R"({"requestId":123,"type":"GET_STATUS"})");
+
+  const auto result = sender_outbound()->Send(message);
+  ASSERT_TRUE(result.ok()) << result;
+}
+
+TEST_F(ApplicationAgentTest, RepliesToBroadcastRequestFromPlatformReceiverId) {
+  agent()->SetReceiverInfo(MakeTestReceiverInfo());
+
+  EXPECT_CALL(*sender_inbound(), OnMessage(_, _))
+      .WillOnce([&](CastSocket*, CastMessage message) {
+        const json::Value payload =
+            ValidateAndParseMessage(message, kPlatformReceiverId,
+                                    kPlatformSenderId, kDiscoveryNamespace);
+        EXPECT_EQ("DEVICE_INFO", payload["type"].asString());
+        EXPECT_EQ(3, payload["requestId"].asInt());
+      });
+  auto result = sender_outbound()->Send(
+      MakeCastMessage(kPlatformSenderId, kBroadcastId, kDiscoveryNamespace, R"({
+        "requestId":3,
+        "type":"GET_DEVICE_INFO"
+      })"));
+  ASSERT_TRUE(result.ok()) << result;
+}
+
+TEST_F(ApplicationAgentTest, RepliesToBroadcastLaunchFromPlatformReceiverId) {
+  StrictMock<FakeApplication> some_app("1A2B3C4D", "Something Doer");
+  agent()->RegisterApplication(&some_app);
+
+  Sequence sequence;
+  EXPECT_CALL(*idle_app(), DidStop()).InSequence(sequence);
+  EXPECT_CALL(some_app, DidLaunch(_, NotNull())).InSequence(sequence);
+  // The RECEIVER_STATUS broadcast to all senders.
+  EXPECT_CALL(*sender_inbound(), OnMessage(_, _))
+      .InSequence(sequence)
+      .WillOnce([&](CastSocket*, CastMessage message) {
+        const json::Value payload = ValidateAndParseMessage(
+            message, kPlatformReceiverId, kBroadcastId, kReceiverNamespace);
+        EXPECT_EQ("RECEIVER_STATUS", payload["type"].asString());
+        EXPECT_EQ(0, payload["requestId"].asInt());
+      });
+  // The reply to the requester, then the follow-up RECEIVER_STATUS.
+  EXPECT_CALL(*sender_inbound(), OnMessage(_, _))
+      .InSequence(sequence)
+      .WillOnce([&](CastSocket*, CastMessage message) {
+        const json::Value payload =
+            ValidateAndParseMessage(message, kPlatformReceiverId,
+                                    kPlatformSenderId, kReceiverNamespace);
+        EXPECT_EQ("LAUNCH_STATUS", payload["type"].asString());
+        EXPECT_EQ(17, payload["launchRequestId"].asInt());
+      });
+  EXPECT_CALL(*sender_inbound(), OnMessage(_, _))
+      .InSequence(sequence)
+      .WillOnce([&](CastSocket*, CastMessage message) {
+        const json::Value payload =
+            ValidateAndParseMessage(message, kPlatformReceiverId,
+                                    kPlatformSenderId, kReceiverNamespace);
+        EXPECT_EQ("RECEIVER_STATUS", payload["type"].asString());
+        EXPECT_EQ(17, payload["requestId"].asInt());
+      });
+
+  auto launch_result = sender_outbound()->Send(
+      MakeCastMessage(kPlatformSenderId, kBroadcastId, kReceiverNamespace, R"({
+        "requestId":17,
+        "type":"LAUNCH",
+        "appId":"1A2B3C4D"
+      })"));
+  ASSERT_TRUE(launch_result.ok()) << launch_result;
+  Mock::VerifyAndClearExpectations(idle_app());
+  Mock::VerifyAndClearExpectations(&some_app);
+  Mock::VerifyAndClearExpectations(sender_inbound());
+
+  // Unregistering stops the app, which relaunches the idle screen app and
+  // broadcasts another RECEIVER_STATUS.
+  EXPECT_CALL(some_app, DidStop());
+  EXPECT_CALL(*idle_app(), DidLaunch(_, NotNull()));
+  EXPECT_CALL(*sender_inbound(), OnMessage(_, _));
+  agent()->UnregisterApplication(&some_app);
+  Mock::VerifyAndClearExpectations(idle_app());
+  Mock::VerifyAndClearExpectations(&some_app);
+  Mock::VerifyAndClearExpectations(sender_inbound());
 }
 
 TEST_F(ApplicationAgentTest, FailsLaunchRequestWithBadAppID) {

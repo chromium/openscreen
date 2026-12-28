@@ -26,6 +26,13 @@ std::string GetFirstAppId(ApplicationAgent::Application* app) {
   return app_ids.empty() ? std::string() : app_ids.front();
 }
 
+// Returns the ID to report for the receiver in device info replies: its unique
+// ID if it has one, and its discovery instance ID otherwise.
+const std::string& GetDeviceId(const ReceiverInfo& receiver_info) {
+  return !receiver_info.unique_id.empty() ? receiver_info.unique_id
+                                          : receiver_info.GetInstanceId();
+}
+
 }  // namespace
 
 ApplicationAgent::ApplicationAgent(
@@ -132,7 +139,11 @@ void ApplicationAgent::OnMessage(VirtualConnectionRouter* router,
     return;
   }
 
-  const ErrorOr<json::Value> request = json::Parse(message.payload_utf8());
+  if (message.payload_type() != proto::CastMessage_PayloadType_STRING) {
+    return;
+  }
+
+  const ErrorOr<json::Value> request = json::Parse(GetPayload(message));
   if (request.is_error() || request.value().type() != json::objectValue) {
     return;
   }
@@ -143,8 +154,6 @@ void ApplicationAgent::OnMessage(VirtualConnectionRouter* router,
       response = HandlePing();
     }
   } else if (ns == kReceiverNamespace) {
-    const json::Value& value =
-        request.value().get(kMessageKeyType, json::Value::nullSingleton());
     if (request.value()[kMessageKeyRequestId].isNull()) {
       response = HandleInvalidCommand(request.value());
     } else if (HasType(request.value(), CastMessageType::kGetAppAvailability)) {
@@ -159,16 +168,12 @@ void ApplicationAgent::OnMessage(VirtualConnectionRouter* router,
       response = HandleInvalidCommand(request.value());
     }
   } else if (ns == kSetupNamespace) {
-    const json::Value& value =
-        request.value().get(kMessageKeyType, json::Value::nullSingleton());
     if (HasType(request.value(), CastMessageType::kEurekaInfo)) {
       response = HandleEurekaInfo(request.value());
     } else {
       response = HandleInvalidCommand(request.value());
     }
   } else if (ns == kDiscoveryNamespace) {
-    const json::Value& value =
-        request.value().get(kMessageKeyType, json::Value::nullSingleton());
     if (HasType(request.value(), CastMessageType::kGetDeviceInfo)) {
       response = HandleDeviceInfo(request.value());
     } else {
@@ -178,9 +183,12 @@ void ApplicationAgent::OnMessage(VirtualConnectionRouter* router,
     // Ignore messages for all other namespaces.
   }
 
+  const std::string reply_source_id = (message.destination_id() == kBroadcastId)
+                                          ? std::string(kPlatformReceiverId)
+                                          : message.destination_id();
   if (!response.empty()) {
-    router_.Send(VirtualConnection{message.destination_id(),
-                                   message.source_id(), ToCastSocketId(socket)},
+    router_.Send(VirtualConnection{reply_source_id, message.source_id(),
+                                   ToCastSocketId(socket)},
                  MakeSimpleUTF8Message(ns, json::Stringify(response).value()));
   }
 
@@ -188,8 +196,8 @@ void ApplicationAgent::OnMessage(VirtualConnectionRouter* router,
   if (HasType(request.value(), CastMessageType::kLaunch) &&
       HasType(response, CastMessageType::kLaunchStatus)) {
     response = HandleGetStatus(request.value());
-    router_.Send(VirtualConnection{message.destination_id(),
-                                   message.source_id(), ToCastSocketId(socket)},
+    router_.Send(VirtualConnection{reply_source_id, message.source_id(),
+                                   ToCastSocketId(socket)},
                  MakeSimpleUTF8Message(ns, json::Stringify(response).value()));
   }
 }
@@ -441,7 +449,7 @@ void ApplicationAgent::BroadcastReceiverStatus() {
 }
 
 void ApplicationAgent::SetReceiverInfo(ReceiverInfo receiver_info) {
-  receiver_info_ = receiver_info;
+  receiver_info_ = std::move(receiver_info);
 }
 
 void ApplicationAgent::PopulateDeviceInfo(json::Value* out) {
@@ -449,11 +457,11 @@ void ApplicationAgent::PopulateDeviceInfo(json::Value* out) {
 
   message[kMessageKeyControlNotifications] = 1;
   message[kMessageKeyDeviceCapabilities] = kDefaultDeviceCapabilities;
-  message[kMessageKeyDeviceId] = receiver_info_.GetInstanceId();
+  message[kMessageKeyDeviceId] = GetDeviceId(receiver_info_);
   message[kMessageKeyDeviceModel] = receiver_info_.model_name;
   message[kMessageKeyFriendlyName] = receiver_info_.friendly_name;
   message[kMessageKeyType] =
-      CastMessageTypeToString(CastMessageType::kGetDeviceInfo);
+      CastMessageTypeToString(CastMessageType::kDeviceInfo);
 }
 
 void ApplicationAgent::PopulateEurekaInfo(json::Value* out) {
@@ -462,11 +470,12 @@ void ApplicationAgent::PopulateEurekaInfo(json::Value* out) {
   json::Value& data = message[kMessageKeyData];
   data[kMessageKeyVersion] = 12;
   data[kMessageKeyName] = receiver_info_.friendly_name;
+  data[kMessageKeyTosAccepted] = true;
 
   json::Value& device_info = data[kMessageKeyDeviceInfo];
   device_info[kMessageKeyManufacturer] = "google";
   device_info[kMessageKeyProductName] = receiver_info_.model_name;
-  device_info[kMessageKeySsdpUdn] = receiver_info_.GetInstanceId();
+  device_info[kMessageKeySsdpUdn] = GetDeviceId(receiver_info_);
 
   json::Value& build_info = data[kMessageKeyBuildInfo];
   build_info[kMessageKeyBuildType] = 2;

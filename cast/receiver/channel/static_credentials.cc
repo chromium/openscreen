@@ -4,9 +4,11 @@
 
 #include "cast/receiver/channel/static_credentials.h"
 
+#include <openssl/err.h>
 #include <openssl/mem.h>
 #include <openssl/pem.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <memory>
 #include <string>
@@ -25,8 +27,63 @@ using FileUniquePtr = std::unique_ptr<FILE, decltype(&fclose)>;
 constexpr char kGeneratedRootCertificateName[] =
     "generated_root_cast_receiver.crt";
 constexpr char kGeneratedPrivateKey[] = "generated_root_cast_receiver.key";
-constexpr int kThreeDaysInSeconds = 3 * 24 * 60 * 60;
-constexpr auto kCertificateDuration = std::chrono::seconds(kThreeDaysInSeconds);
+// Lifetime of every generated certificate: the root, intermediate, device and
+// TLS certificates. Some senders reject a self-signed TLS certificate that is
+// valid for longer than 48 hours.
+constexpr std::chrono::hours kCertificateDuration{24};
+
+// Generates a new RSA key pair and a self-signed TLS certificate for it.
+ErrorOr<TlsCredentials> GenerateTlsCredentials() {
+  bssl::UniquePtr<EVP_PKEY> tls_key = GenerateRsaKeyPair();
+  OSP_CHECK(tls_key);
+  OSP_CHECK_EQ(EVP_PKEY_id(tls_key.get()), EVP_PKEY_RSA);
+  ErrorOr<bssl::UniquePtr<X509>> tls_cert_or_error =
+      CreateSelfSignedX509Certificate("Test Device TLS", kCertificateDuration,
+                                      *tls_key, GetWallTimeSinceUnixEpoch());
+  if (!tls_cert_or_error) {
+    return tls_cert_or_error.error();
+  }
+
+  RSA* rsa_key = EVP_PKEY_get0_RSA(tls_key.get());
+  size_t pkey_len = 0;
+  uint8_t* pkey_bytes = nullptr;
+  OSP_CHECK(RSA_private_key_to_bytes(&pkey_bytes, &pkey_len, rsa_key));
+  OSP_CHECK_GT(pkey_len, 0u);
+  std::vector<uint8_t> tls_key_serial(pkey_bytes, pkey_bytes + pkey_len);
+  OPENSSL_free(pkey_bytes);
+
+  pkey_len = 0;
+  pkey_bytes = nullptr;
+  OSP_CHECK(RSA_public_key_to_bytes(&pkey_bytes, &pkey_len, rsa_key));
+  OSP_CHECK_GT(pkey_len, 0u);
+  std::vector<uint8_t> tls_pub_serial(pkey_bytes, pkey_bytes + pkey_len);
+  OPENSSL_free(pkey_bytes);
+
+  ErrorOr<std::vector<uint8_t>> tls_cert_serial =
+      ExportX509CertificateToDer(*tls_cert_or_error.value());
+  if (!tls_cert_serial) {
+    return tls_cert_serial.error();
+  }
+
+  return TlsCredentials{std::move(tls_key_serial), std::move(tls_pub_serial),
+                        std::move(tls_cert_serial.value())};
+}
+
+// Generates new TLS credentials and bundles them with `device_creds` and
+// `root_cert_der`.
+ErrorOr<GeneratedCredentials> MakeGeneratedCredentials(
+    DeviceCredentials device_creds,
+    std::vector<uint8_t> root_cert_der) {
+  ErrorOr<TlsCredentials> tls_creds = GenerateTlsCredentials();
+  if (!tls_creds) {
+    return tls_creds.error();
+  }
+
+  auto provider = std::make_unique<StaticCredentialsProvider>(
+      std::move(device_creds), tls_creds.value().der_x509_cert);
+  return GeneratedCredentials{std::move(provider), std::move(tls_creds.value()),
+                              std::move(root_cert_der)};
+}
 
 ErrorOr<GeneratedCredentials> GenerateCredentials(
     std::string device_certificate_id,
@@ -76,47 +133,51 @@ ErrorOr<GeneratedCredentials> GenerateCredentials(
   out = &trust_anchor_der[0];
   i2d_X509(root_cert, &out);
 
-  // TLS key pair + certificate generation.
-  bssl::UniquePtr<EVP_PKEY> tls_key = GenerateRsaKeyPair();
-  OSP_CHECK_EQ(EVP_PKEY_id(tls_key.get()), EVP_PKEY_RSA);
-  ErrorOr<bssl::UniquePtr<X509>> tls_cert_or_error =
-      CreateSelfSignedX509Certificate("Test Device TLS", kCertificateDuration,
-                                      *tls_key, GetWallTimeSinceUnixEpoch());
-  OSP_CHECK(tls_cert_or_error);
-  bssl::UniquePtr<X509> tls_cert = std::move(tls_cert_or_error.value());
+  return MakeGeneratedCredentials(std::move(device_creds),
+                                  std::move(trust_anchor_der));
+}
 
-  // TLS private key serialization.
-  RSA* rsa_key = EVP_PKEY_get0_RSA(tls_key.get());
-  size_t pkey_len = 0;
-  uint8_t* pkey_bytes = nullptr;
-  OSP_CHECK(RSA_private_key_to_bytes(&pkey_bytes, &pkey_len, rsa_key));
-  OSP_CHECK_GT(pkey_len, 0u);
-  std::vector<uint8_t> tls_key_serial(pkey_bytes, pkey_bytes + pkey_len);
-  OPENSSL_free(pkey_bytes);
+ErrorOr<GeneratedCredentials> GenerateCredentialsFromDeviceChain(
+    bssl::UniquePtr<EVP_PKEY> private_key,
+    std::vector<bssl::UniquePtr<X509>> x509_chain) {
+  OSP_CHECK(private_key);
+  OSP_CHECK(!x509_chain.empty());
 
-  // TLS public key serialization.
-  pkey_len = 0;
-  pkey_bytes = nullptr;
-  OSP_CHECK(RSA_public_key_to_bytes(&pkey_bytes, &pkey_len, rsa_key));
-  OSP_CHECK_GT(pkey_len, 0u);
-  std::vector<uint8_t> tls_pub_serial(pkey_bytes, pkey_bytes + pkey_len);
-  OPENSSL_free(pkey_bytes);
+  if (X509_check_private_key(x509_chain.front().get(), private_key.get()) !=
+      1) {
+    ClearOpenSSLERRStack(CURRENT_LOCATION);
+    if (x509_chain.size() > 1 &&
+        X509_check_private_key(x509_chain.back().get(), private_key.get()) ==
+            1) {
+      std::reverse(x509_chain.begin(), x509_chain.end());
+    } else {
+      ClearOpenSSLERRStack(CURRENT_LOCATION);
+      return Error(Error::Code::kParameterInvalid,
+                   "Private key does not match leaf certificate in chain");
+    }
+  }
+  if (X509_check_ca(x509_chain.front().get()) == 1) {
+    return Error(
+        Error::Code::kParameterInvalid,
+        "Leaf certificate in device chain must not be a CA certificate");
+  }
 
-  // TLS cert serialization.
-  cert_length = 0;
-  cert_length = i2d_X509(tls_cert.get(), nullptr);
-  OSP_CHECK_GT(cert_length, 0);
-  std::vector<uint8_t> tls_cert_serial(cert_length);
-  out = &tls_cert_serial[0];
-  i2d_X509(tls_cert.get(), &out);
+  DeviceCredentials device_creds;
+  device_creds.certs.reserve(x509_chain.size());
+  for (const bssl::UniquePtr<X509>& cert : x509_chain) {
+    ErrorOr<std::vector<uint8_t>> der = ExportX509CertificateToDer(*cert);
+    if (!der) {
+      return der.error();
+    }
+    device_creds.certs.emplace_back(der.value().begin(), der.value().end());
+  }
+  device_creds.private_key = std::move(private_key);
 
-  auto provider = std::make_unique<StaticCredentialsProvider>(
-      std::move(device_creds), tls_cert_serial);
-  return GeneratedCredentials{
-      std::move(provider),
-      TlsCredentials{std::move(tls_key_serial), std::move(tls_pub_serial),
-                     std::move(tls_cert_serial)},
-      std::move(trust_anchor_der)};
+  // The last certificate in the chain is reported as the root.
+  const std::string& last_cert = device_creds.certs.back();
+  std::vector<uint8_t> root_cert_der(last_cert.begin(), last_cert.end());
+  return MakeGeneratedCredentials(std::move(device_creds),
+                                  std::move(root_cert_der));
 }
 
 bssl::UniquePtr<EVP_PKEY> GeneratePrivateKey() {
@@ -149,10 +210,9 @@ ErrorOr<GeneratedCredentials> GenerateCredentialsInternal(
                  "Missing private key file path");
   }
 
-  bssl::UniquePtr<EVP_PKEY> root_key =
-      bssl::UniquePtr<EVP_PKEY>(PEM_read_PrivateKey(
-          key_file.get(), nullptr /* x */, nullptr /* cb */, nullptr /* u */));
-  if (!root_key) {
+  bssl::UniquePtr<EVP_PKEY> private_key(PEM_read_PrivateKey(
+      key_file.get(), nullptr /* x */, nullptr /* cb */, nullptr /* u */));
+  if (!private_key) {
     return Error(Error::Code::kParseError, "Failed to parse private key file");
   }
 
@@ -162,15 +222,38 @@ ErrorOr<GeneratedCredentials> GenerateCredentialsInternal(
                  "Missing server certificate file path");
   }
 
-  bssl::UniquePtr<X509> root_cert = bssl::UniquePtr<X509>(PEM_read_X509(
-      cert_file.get(), nullptr /* x */, nullptr /* cb */, nullptr /* u */));
-  if (!root_cert) {
+  std::vector<bssl::UniquePtr<X509>> x509_chain;
+  while (bssl::UniquePtr<X509> cert{PEM_read_X509(
+      cert_file.get(), nullptr /* x */, nullptr /* cb */, nullptr /* u */)}) {
+    x509_chain.push_back(std::move(cert));
+  }
+  // PEM_read_X509 pushes PEM_R_NO_START_LINE on normal EOF; any other error
+  // indicates a malformed or truncated certificate block.
+  const uint32_t last_error = ERR_peek_last_error();
+  ClearOpenSSLERRStack(CURRENT_LOCATION);
+  if (ERR_GET_LIB(last_error) != ERR_LIB_PEM ||
+      ERR_GET_REASON(last_error) != PEM_R_NO_START_LINE || x509_chain.empty()) {
     return Error(Error::Code::kParseError,
                  "Failed to parse server certificate");
   }
 
-  return GenerateCredentials(device_certificate_id, root_key.get(),
-                             root_cert.get());
+  // Single CA root certificate (-g): mint ephemeral intermediate + leaf chain
+  // anchored to the developer root CA.
+  if (x509_chain.size() == 1 && X509_check_ca(x509_chain.front().get()) == 1) {
+    if (X509_check_private_key(x509_chain.front().get(), private_key.get()) !=
+        1) {
+      ClearOpenSSLERRStack(CURRENT_LOCATION);
+      return Error(Error::Code::kParameterInvalid,
+                   "Private key does not match root CA certificate");
+    }
+    return GenerateCredentials(device_certificate_id, private_key.get(),
+                               x509_chain.front().get());
+  }
+
+  // Multi-certificate chain or non-CA leaf certificate: load the supplied
+  // [leaf, intermediates...] chain directly for Cast DeviceAuth.
+  return GenerateCredentialsFromDeviceChain(std::move(private_key),
+                                            std::move(x509_chain));
 }
 
 }  // namespace
