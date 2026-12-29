@@ -145,12 +145,19 @@ void VirtualConnectionRouter::TakeSocket(SocketErrorHandler* error_handler,
                                          std::unique_ptr<CastSocket> socket) {
   int id = socket->socket_id();
   socket->SetClient(this);
-  sockets_.emplace(id, SocketWithHandler{std::move(socket), error_handler});
+  auto [it, inserted] =
+      sockets_.emplace(id, SocketWithHandler{std::move(socket), error_handler});
+  if (inserted && heartbeat_handler_) {
+    heartbeat_handler_->OnSocketAdded(id);
+  }
 }
 
 void VirtualConnectionRouter::CloseSocket(int id) {
   auto it = sockets_.find(id);
   if (it != sockets_.end()) {
+    if (heartbeat_handler_) {
+      heartbeat_handler_->OnSocketRemoved(id);
+    }
     reassembler_.DropMessagesForSocket(id);
     RemoveConnectionsBySocketId(id);
     std::unique_ptr<CastSocket> socket = std::move(it->second.socket);
@@ -264,12 +271,36 @@ void VirtualConnectionRouter::OnError(CastSocket* socket, const Error& error) {
   const int id = socket->socket_id();
   auto it = sockets_.find(id);
   if (it != sockets_.end()) {
+    if (heartbeat_handler_) {
+      heartbeat_handler_->OnSocketRemoved(id);
+    }
     reassembler_.DropMessagesForSocket(id);
     RemoveConnectionsBySocketId(id);
     std::unique_ptr<CastSocket> socket_owned = std::move(it->second.socket);
     SocketErrorHandler* error_handler = it->second.error_handler.get();
     sockets_.erase(it);
     error_handler->OnError(socket, error);
+  }
+}
+
+void VirtualConnectionRouter::set_heartbeat_namespace_handler(
+    HeartbeatNamespaceHandler* handler) {
+  OSP_CHECK(!heartbeat_handler_ || !handler);
+  heartbeat_handler_ = handler;
+  if (heartbeat_handler_) {
+    for (const auto& entry : sockets_) {
+      heartbeat_handler_->OnSocketAdded(entry.first);
+    }
+  }
+}
+
+void VirtualConnectionRouter::TriggerSocketError(int socket_id,
+                                                 const Error& error) {
+  // Routes directly into OnError(), which erases and destroys the CastSocket
+  // without first mutating CastSocket::state_.
+  auto it = sockets_.find(socket_id);
+  if (it != sockets_.end()) {
+    OnError(it->second.socket.get(), error);
   }
 }
 
@@ -283,6 +314,9 @@ void VirtualConnectionRouter::OnMessage(CastSocket* socket,
     OSP_DLOG_ERROR << "Failed to reassemble message: "
                    << reassembled_or_error.error();
     return;
+  }
+  if (heartbeat_handler_) {
+    heartbeat_handler_->OnSocketActivity(socket->socket_id());
   }
   if (!reassembled_or_error.value().has_value()) {
     return;

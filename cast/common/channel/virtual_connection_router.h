@@ -138,9 +138,9 @@ class VirtualConnectionRouter final : public CastSocket::Client {
     connection_handler_ = handler;
   }
 
-  void set_heartbeat_namespace_handler(HeartbeatNamespaceHandler* handler) {
-    heartbeat_handler_ = handler;
-  }
+  void set_heartbeat_namespace_handler(HeartbeatNamespaceHandler* handler);
+
+  void TriggerSocketError(int socket_id, const Error& error);
 
  private:
   // This struct simply stores the remainder of the data {VirtualConnection,

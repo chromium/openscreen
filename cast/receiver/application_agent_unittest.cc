@@ -19,9 +19,12 @@
 #include "gtest/gtest.h"
 #include "platform/api/time.h"
 #include "platform/base/byte_span.h"
+#include "platform/test/fake_clock.h"
 #include "platform/test/fake_task_runner.h"
 #include "platform/test/paths.h"
+#include "util/chrono_helpers.h"
 #include "util/json/json_serialization.h"
+#include "util/raw_ptr.h"
 #include "util/read_file.h"
 
 namespace openscreen::cast {
@@ -94,6 +97,7 @@ class FakeApplication : public ApplicationAgent::Application,
   // confirming those methods were called.
   MOCK_METHOD(void, DidLaunch, (json::Value params, MessagePort* port), ());
   MOCK_METHOD(void, DidStop, (), ());
+  MOCK_METHOD(void, DidStopWithError, (const Error& error), ());
 
   // MessagePort::Client overrides.
   MOCK_METHOD(void,
@@ -149,6 +153,12 @@ class FakeApplication : public ApplicationAgent::Application,
     DidStop();
   }
 
+  void StopWithError(const Error& error) override {
+    EXPECT_TRUE(is_launched_);
+    is_launched_ = false;
+    DidStopWithError(error);
+  }
+
  private:
   const std::vector<std::string> app_ids_;
   const std::string display_name_;
@@ -173,6 +183,7 @@ class ApplicationAgentTest : public ::testing::Test {
   ~ApplicationAgentTest() override { EXPECT_CALL(idle_app_, DidStop()); }
 
   ApplicationAgent* agent() { return &agent_; }
+  FakeClock& clock() { return clock_; }
   StrictMock<FakeApplication>* idle_app() { return &idle_app_; }
 
   MockCastSocketClient* sender_inbound() {
@@ -258,6 +269,12 @@ class ApplicationAgentTest : public ::testing::Test {
 };
 
 TEST_F(ApplicationAgentTest, JustConnectsWithoutDoingAnything) {}
+
+TEST_F(ApplicationAgentTest, DefaultConstructorDisablesActiveKeepAlive) {
+  EXPECT_CALL(*sender_inbound(), OnMessage(_, _)).Times(0);
+  clock().Advance(HeartbeatNamespaceHandler::kDefaultPingInterval +
+                  HeartbeatNamespaceHandler::kDefaultPongTimeout + seconds(10));
+}
 
 TEST_F(ApplicationAgentTest, IgnoresGarbageMessages) {
   EXPECT_CALL(*sender_inbound(), OnMessage(_, _)).Times(0);
@@ -907,6 +924,312 @@ TEST_F(ApplicationAgentTest, AllowsVirtualConnectionsToApp) {
       VirtualConnection{transport_id, "any-sender-12345", 0}));
   EXPECT_FALSE(policy->IsConnectionAllowed(
       VirtualConnection{"wherever i likes", "any-sender-12345", 0}));
+}
+
+class ApplicationAgentHeartbeatTest : public ::testing::Test {
+ protected:
+  static constexpr Clock::duration kPingInterval = seconds(10);
+  static constexpr Clock::duration kPongTimeout = seconds(5);
+
+  ApplicationAgentHeartbeatTest() {
+    EXPECT_CALL(idle_app_, DidLaunch(_, NotNull()));
+    agent_.RegisterApplication(&idle_app_, true);
+    Mock::VerifyAndClearExpectations(&idle_app_);
+
+    agent_.RegisterApplication(&test_app_);
+    socket_ = socket_pair_.socket.get();
+    static_cast<ReceiverSocketFactory::Client*>(&agent_)->OnConnected(
+        nullptr, socket_pair_.local_endpoint, std::move(socket_pair_.socket));
+  }
+
+  ~ApplicationAgentHeartbeatTest() override {
+    EXPECT_CALL(idle_app_, DidStop());
+  }
+
+  void LaunchTestApp() {
+    EXPECT_CALL(idle_app_, DidStop());
+    EXPECT_CALL(test_app_, DidLaunch(_, NotNull()))
+        .WillOnce([this](json::Value, MessagePort* port) {
+          port->SetClient(test_app_);
+        });
+    EXPECT_CALL(socket_pair_.mock_peer_client, OnMessage(_, _)).Times(3);
+    ASSERT_TRUE(
+        socket_pair_.peer_socket
+            ->Send(ApplicationAgentTest::MakeCastMessage(
+                kPlatformSenderId, kPlatformReceiverId, kReceiverNamespace,
+                R"({"requestId":1,"type":"LAUNCH","appId":"1A2B3C4D"})"))
+            .ok());
+    Mock::VerifyAndClearExpectations(&idle_app_);
+    Mock::VerifyAndClearExpectations(&test_app_);
+    Mock::VerifyAndClearExpectations(&socket_pair_.mock_peer_client);
+  }
+
+  void TearDown() override {
+    socket_ = nullptr;
+    if (expect_final_receiver_status_) {
+      EXPECT_CALL(socket_pair_.mock_peer_client, OnMessage(_, _)).Times(1);
+    }
+    agent_.UnregisterApplication(&test_app_);
+  }
+
+  FakeClock clock_{Clock::time_point() + std::chrono::hours(1)};
+  FakeTaskRunner task_runner_{clock_};
+  FakeCastSocketPair socket_pair_;
+  StrictMock<FakeApplication> idle_app_{"E8C28D3C", "Backdrop"};
+  StrictMock<FakeApplication> test_app_{"1A2B3C4D", "Test App"};
+  TestCredentialsProvider creds_;
+  ApplicationAgent agent_{task_runner_, creds_, "fakeId",
+                          HeartbeatNamespaceHandler::KeepAliveConfig{
+                              .ping_interval = kPingInterval,
+                              .pong_timeout = kPongTimeout,
+                              .now_function = &FakeClock::now,
+                          }};
+  raw_ptr<CastSocket> socket_ = nullptr;
+  bool expect_final_receiver_status_ = true;
+};
+
+TEST_F(ApplicationAgentHeartbeatTest, SendsPingAndKeepsSessionAliveOnPong) {
+  LaunchTestApp();
+
+  EXPECT_CALL(socket_pair_.mock_peer_client, OnMessage(_, _))
+      .WillOnce([](CastSocket*, CastMessage message) {
+        const json::Value payload =
+            ApplicationAgentTest::ValidateAndParseMessage(
+                message, kPlatformTransportId, kPlatformTransportId,
+                kHeartbeatNamespace);
+        EXPECT_EQ(json::Parse(R"({"type":"PING"})").value(), payload);
+      });
+  clock_.Advance(kPingInterval);
+  Mock::VerifyAndClearExpectations(&socket_pair_.mock_peer_client);
+
+  // Reply PONG before pong timeout; session stays active.
+  clock_.Advance(kPongTimeout - seconds(1));
+  ASSERT_TRUE(socket_pair_.peer_socket
+                  ->Send(ApplicationAgentTest::MakeCastMessage(
+                      kPlatformTransportId, kPlatformTransportId,
+                      kHeartbeatNamespace, R"({"type":"PONG"})"))
+                  .ok());
+
+  // Advancing past the original pong timeout does not stop `test_app_`.
+  clock_.Advance(kPongTimeout);
+
+  // Next PING arrives `kPingInterval` after the PONG was received.
+  EXPECT_CALL(socket_pair_.mock_peer_client, OnMessage(_, _))
+      .WillOnce([](CastSocket*, CastMessage message) {
+        const json::Value payload =
+            ApplicationAgentTest::ValidateAndParseMessage(
+                message, kPlatformTransportId, kPlatformTransportId,
+                kHeartbeatNamespace);
+        EXPECT_EQ(json::Parse(R"({"type":"PING"})").value(), payload);
+      });
+  clock_.Advance(kPingInterval - kPongTimeout);
+  Mock::VerifyAndClearExpectations(&socket_pair_.mock_peer_client);
+
+  // Clean up running app before TearDown().
+  EXPECT_CALL(test_app_, DidStop());
+  EXPECT_CALL(idle_app_, DidLaunch(_, NotNull()));
+  EXPECT_CALL(socket_pair_.mock_peer_client, OnMessage(_, _)).Times(1);
+  agent_.StopApplicationIfRunning(&test_app_);
+  Mock::VerifyAndClearExpectations(&socket_pair_.mock_peer_client);
+}
+
+TEST_F(ApplicationAgentHeartbeatTest,
+       StopsApplicationWithPingTimeoutWhenSenderUnresponsive) {
+  LaunchTestApp();
+
+  // Receiver sends a PING after `kPingInterval` of silence.
+  EXPECT_CALL(socket_pair_.mock_peer_client, OnMessage(_, _))
+      .WillOnce([](CastSocket*, CastMessage message) {
+        const json::Value payload =
+            ApplicationAgentTest::ValidateAndParseMessage(
+                message, kPlatformTransportId, kPlatformTransportId,
+                kHeartbeatNamespace);
+        EXPECT_EQ(json::Parse(R"({"type":"PING"})").value(), payload);
+      });
+  clock_.Advance(kPingInterval);
+  Mock::VerifyAndClearExpectations(&socket_pair_.mock_peer_client);
+
+  // No PONG arrives; after `kPongTimeout`, the socket times out and stops
+  // `test_app_` with Error::Code::kCastV2PingTimeout, relaunching `idle_app_`.
+  Sequence timeout_seq;
+  EXPECT_CALL(test_app_, DidStopWithError(_))
+      .InSequence(timeout_seq)
+      .WillOnce([](const Error& error) {
+        EXPECT_EQ(Error::Code::kCastV2PingTimeout, error.code());
+      });
+  EXPECT_CALL(idle_app_, DidLaunch(_, NotNull())).InSequence(timeout_seq);
+  socket_ = nullptr;
+  clock_.Advance(kPongTimeout);
+
+  // The timed-out socket was closed by VirtualConnectionRouter, so no final
+  // RECEIVER_STATUS will be sent to it in TearDown().
+  expect_final_receiver_status_ = false;
+}
+
+TEST_F(ApplicationAgentHeartbeatTest,
+       DefaultStopWithErrorDelegatesToStopOnPingTimeout) {
+  class DefaultStopApplication : public ApplicationAgent::Application,
+                                 public MessagePort::Client {
+   public:
+    MOCK_METHOD(void, DidStop, (), ());
+
+    const std::vector<std::string>& GetAppIds() const override {
+      return app_ids_;
+    }
+    bool Launch(const std::string&,
+                const json::Value&,
+                MessagePort* message_port) override {
+      message_port->SetClient(*this);
+      return true;
+    }
+    std::string GetSessionId() override { return "default-stop-session"; }
+    std::string GetDisplayName() override { return "Default Stop App"; }
+    std::vector<std::string> GetSupportedNamespaces() override { return {}; }
+    void Stop() override { DidStop(); }
+
+    const std::string& source_id() override { return session_id_; }
+    void OnMessage(const std::string&,
+                   const std::string&,
+                   const std::string&) override {}
+    void OnError(const Error&) override {}
+
+   private:
+    const std::vector<std::string> app_ids_{"2B3C4D5E"};
+    const std::string session_id_{"default-stop-session"};
+  };
+
+  StrictMock<DefaultStopApplication> default_app;
+  agent_.RegisterApplication(&default_app);
+
+  EXPECT_CALL(idle_app_, DidStop());
+  EXPECT_CALL(socket_pair_.mock_peer_client, OnMessage(_, _)).Times(3);
+  ASSERT_TRUE(
+      socket_pair_.peer_socket
+          ->Send(ApplicationAgentTest::MakeCastMessage(
+              kPlatformSenderId, kPlatformReceiverId, kReceiverNamespace,
+              R"({"requestId":2,"type":"LAUNCH","appId":"2B3C4D5E"})"))
+          .ok());
+  Mock::VerifyAndClearExpectations(&idle_app_);
+  Mock::VerifyAndClearExpectations(&socket_pair_.mock_peer_client);
+
+  EXPECT_CALL(socket_pair_.mock_peer_client, OnMessage(_, _)).Times(1);
+  clock_.Advance(kPingInterval);
+  Mock::VerifyAndClearExpectations(&socket_pair_.mock_peer_client);
+
+  // Because DefaultStopApplication does not override StopWithError(), the base
+  // implementation must delegate to Stop().
+  Sequence timeout_seq;
+  EXPECT_CALL(default_app, DidStop()).InSequence(timeout_seq);
+  EXPECT_CALL(idle_app_, DidLaunch(_, NotNull())).InSequence(timeout_seq);
+  socket_ = nullptr;
+  clock_.Advance(kPongTimeout);
+  expect_final_receiver_status_ = false;
+
+  agent_.UnregisterApplication(&default_app);
+}
+
+TEST_F(ApplicationAgentHeartbeatTest,
+       ReEntrantUnregisterDuringStopWithErrorDoesNotDoubleStopOrRelaunch) {
+  LaunchTestApp();
+
+  EXPECT_CALL(socket_pair_.mock_peer_client, OnMessage(_, _)).Times(1);
+  clock_.Advance(kPingInterval);
+  Mock::VerifyAndClearExpectations(&socket_pair_.mock_peer_client);
+
+  Sequence timeout_seq;
+  EXPECT_CALL(test_app_, DidStopWithError(_))
+      .InSequence(timeout_seq)
+      .WillOnce([this](const Error& error) {
+        EXPECT_EQ(Error::Code::kCastV2PingTimeout, error.code());
+        // Synchronously calling StopApplicationIfRunning /
+        // UnregisterApplication during StopWithError must be a no-op for the
+        // already-stopping app.
+        agent_.StopApplicationIfRunning(&test_app_);
+        agent_.UnregisterApplication(&test_app_);
+      });
+  EXPECT_CALL(test_app_, DidStop()).Times(0);
+  EXPECT_CALL(idle_app_, DidLaunch(_, NotNull()))
+      .Times(1)
+      .InSequence(timeout_seq);
+  socket_ = nullptr;
+  clock_.Advance(kPongTimeout);
+  expect_final_receiver_status_ = false;
+}
+
+TEST_F(ApplicationAgentHeartbeatTest, NonTimeoutSocketErrorCallsStopWithError) {
+  LaunchTestApp();
+
+  Sequence err_seq;
+  EXPECT_CALL(test_app_, DidStopWithError(_))
+      .InSequence(err_seq)
+      .WillOnce([](const Error& error) {
+        EXPECT_EQ(Error::Code::kSocketClosedFailure, error.code());
+      });
+  EXPECT_CALL(idle_app_, DidLaunch(_, NotNull())).InSequence(err_seq);
+  EXPECT_CALL(socket_pair_.mock_peer_client, OnMessage(_, _)).Times(1);
+  static_cast<VirtualConnectionRouter::SocketErrorHandler*>(&agent_)->OnError(
+      socket_.get(), Error::Code::kSocketClosedFailure);
+  Mock::VerifyAndClearExpectations(&socket_pair_.mock_peer_client);
+}
+
+TEST_F(ApplicationAgentHeartbeatTest, SocketCloseCallsStop) {
+  LaunchTestApp();
+
+  Sequence close_seq;
+  EXPECT_CALL(test_app_, DidStop()).InSequence(close_seq);
+  EXPECT_CALL(idle_app_, DidLaunch(_, NotNull())).InSequence(close_seq);
+  EXPECT_CALL(socket_pair_.mock_peer_client, OnMessage(_, _)).Times(1);
+  static_cast<VirtualConnectionRouter::SocketErrorHandler*>(&agent_)->OnClose(
+      socket_.get());
+  Mock::VerifyAndClearExpectations(&socket_pair_.mock_peer_client);
+}
+
+TEST_F(ApplicationAgentHeartbeatTest,
+       NonSessionSocketTimeoutDoesNotStopRunningApplication) {
+  LaunchTestApp();
+
+  // Connect a second idle socket that never responds to heartbeat PINGs.
+  FakeCastSocketPair second_pair;
+  static_cast<ReceiverSocketFactory::Client*>(&agent_)->OnConnected(
+      nullptr, second_pair.local_endpoint, std::move(second_pair.socket));
+
+  // Both sockets receive a PING after `kPingInterval`.
+  EXPECT_CALL(socket_pair_.mock_peer_client, OnMessage(_, _))
+      .WillOnce([](CastSocket*, CastMessage message) {
+        const json::Value payload =
+            ApplicationAgentTest::ValidateAndParseMessage(
+                message, kPlatformTransportId, kPlatformTransportId,
+                kHeartbeatNamespace);
+        EXPECT_EQ(json::Parse(R"({"type":"PING"})").value(), payload);
+      });
+  EXPECT_CALL(second_pair.mock_peer_client, OnMessage(_, _))
+      .WillOnce([](CastSocket*, CastMessage message) {
+        const json::Value payload =
+            ApplicationAgentTest::ValidateAndParseMessage(
+                message, kPlatformTransportId, kPlatformTransportId,
+                kHeartbeatNamespace);
+        EXPECT_EQ(json::Parse(R"({"type":"PING"})").value(), payload);
+      });
+  clock_.Advance(kPingInterval);
+  Mock::VerifyAndClearExpectations(&socket_pair_.mock_peer_client);
+  Mock::VerifyAndClearExpectations(&second_pair.mock_peer_client);
+
+  // Only the session socket replies PONG; the second socket times out silently
+  // without stopping `test_app_`.
+  ASSERT_TRUE(socket_pair_.peer_socket
+                  ->Send(ApplicationAgentTest::MakeCastMessage(
+                      kPlatformTransportId, kPlatformTransportId,
+                      kHeartbeatNamespace, R"({"type":"PONG"})"))
+                  .ok());
+  clock_.Advance(kPongTimeout);
+
+  // Clean up running app before TearDown().
+  EXPECT_CALL(test_app_, DidStop());
+  EXPECT_CALL(idle_app_, DidLaunch(_, NotNull()));
+  EXPECT_CALL(socket_pair_.mock_peer_client, OnMessage(_, _)).Times(1);
+  EXPECT_CALL(second_pair.mock_peer_client, OnMessage(_, _)).Times(0);
+  agent_.StopApplicationIfRunning(&test_app_);
+  Mock::VerifyAndClearExpectations(&socket_pair_.mock_peer_client);
 }
 
 }  // namespace

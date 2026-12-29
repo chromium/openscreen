@@ -38,10 +38,12 @@ const std::string& GetDeviceId(const ReceiverInfo& receiver_info) {
 ApplicationAgent::ApplicationAgent(
     TaskRunner& task_runner,
     DeviceAuthNamespaceHandler::CredentialsProvider& credentials_provider,
-    const std::string& device_uuid)
+    const std::string& device_uuid,
+    std::optional<HeartbeatNamespaceHandler::KeepAliveConfig> heartbeat_config)
     : task_runner_(task_runner),
       auth_handler_(credentials_provider),
       connection_handler_(router_, *this),
+      heartbeat_handler_(router_, task_runner, std::move(heartbeat_config)),
       message_port_(router_),
       device_id_(device_uuid) {
   router_.AddHandlerForLocalId(kPlatformReceiverId, this);
@@ -149,11 +151,7 @@ void ApplicationAgent::OnMessage(VirtualConnectionRouter* router,
   }
 
   json::Value response;
-  if (ns == kHeartbeatNamespace) {
-    if (HasType(request.value(), CastMessageType::kPing)) {
-      response = HandlePing();
-    }
-  } else if (ns == kReceiverNamespace) {
+  if (ns == kReceiverNamespace) {
     if (request.value()[kMessageKeyRequestId].isNull()) {
       response = HandleInvalidCommand(request.value());
     } else if (HasType(request.value(), CastMessageType::kGetAppAvailability)) {
@@ -226,14 +224,8 @@ void ApplicationAgent::OnClose(CastSocket* socket) {
 void ApplicationAgent::OnError(CastSocket* socket, const Error& error) {
   if (message_port_.GetSocketId() == ToCastSocketId(socket)) {
     OSP_LOG_ERROR << "Cast agent received socket error: " << error;
-    GoIdle();
+    GoIdle(error);
   }
-}
-
-json::Value ApplicationAgent::HandlePing() {
-  json::Value response;
-  response[kMessageKeyType] = CastMessageTypeToString(CastMessageType::kPong);
-  return response;
 }
 
 json::Value ApplicationAgent::HandleGetAppAvailability(
@@ -336,7 +328,8 @@ json::Value ApplicationAgent::HandleInvalidCommand(const json::Value& request) {
 
 Error ApplicationAgent::SwitchToApplication(std::string app_id,
                                             const json::Value& app_params,
-                                            CastSocket* socket) {
+                                            CastSocket* socket,
+                                            const Error& stop_error) {
   Error error = Error::Code::kNone;
   Application* desired_app = nullptr;
   Application* fallback_app = nullptr;
@@ -357,10 +350,15 @@ Error ApplicationAgent::SwitchToApplication(std::string app_id,
   }
 
   if (launched_app_) {
-    launched_app_->Stop();
-    message_port_.SetSocket({});
+    Application* const app_to_stop = launched_app_;
     launched_app_ = nullptr;
-    launched_via_app_id_ = {};
+    launched_via_app_id_.clear();
+    if (!stop_error.ok()) {
+      app_to_stop->StopWithError(stop_error);
+    } else {
+      app_to_stop->Stop();
+    }
+    message_port_.SetSocket({});
   }
 
   if (desired_app) {
@@ -389,12 +387,12 @@ Error ApplicationAgent::SwitchToApplication(std::string app_id,
   return error;
 }
 
-void ApplicationAgent::GoIdle() {
+void ApplicationAgent::GoIdle(const Error& stop_error) {
   std::string app_id;
   if (idle_screen_app_) {
     app_id = GetFirstAppId(idle_screen_app_.get());
   }
-  SwitchToApplication(app_id, {}, nullptr);
+  SwitchToApplication(app_id, {}, nullptr, stop_error);
 }
 
 void ApplicationAgent::PopulateReceiverStatus(json::Value* out) {

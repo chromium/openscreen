@@ -7,11 +7,13 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "cast/common/channel/cast_socket_message_port.h"
 #include "cast/common/channel/connection_namespace_handler.h"
+#include "cast/common/channel/heartbeat_namespace_handler.h"
 #include "cast/common/channel/virtual_connection_router.h"
 #include "cast/common/public/cast_socket.h"
 #include "cast/common/public/receiver_info.h"
@@ -78,14 +80,23 @@ class ApplicationAgent final
     // Stops the application, if running.
     virtual void Stop() = 0;
 
+    // Optional: Stops the application due to a fatal socket error (for example,
+    // Error::Code::kCastV2PingTimeout on heartbeat timeout). Defaults to
+    // calling Stop().
+    virtual void StopWithError(const Error& error) { Stop(); }
+
    protected:
     virtual ~Application();
   };
 
+  // Active heartbeat keepalive is disabled by default (`std::nullopt`, passive
+  // PONG-only mode) and is enabled when callers pass a `KeepAliveConfig`.
   ApplicationAgent(
       TaskRunner& task_runner,
       DeviceAuthNamespaceHandler::CredentialsProvider& credentials_provider,
-      const std::string& device_uuid);
+      const std::string& device_uuid,
+      std::optional<HeartbeatNamespaceHandler::KeepAliveConfig>
+          heartbeat_config = std::nullopt);
 
   ~ApplicationAgent() final;
 
@@ -129,7 +140,6 @@ class ApplicationAgent final
   // OnMessage() delegates to these to take action for each `request`. Each of
   // these returns a non-empty response message if a reply should be sent back
   // to the requestor.
-  json::Value HandlePing();
   json::Value HandleGetAppAvailability(const json::Value& request);
   json::Value HandleGetStatus(const json::Value& request);
   json::Value HandleDeviceInfo(const json::Value& request);
@@ -145,10 +155,11 @@ class ApplicationAgent final
   // request.
   Error SwitchToApplication(std::string app_id,
                             const json::Value& app_params,
-                            CastSocket* socket);
+                            CastSocket* socket,
+                            const Error& stop_error = Error::None());
 
   // Stops the currently-running Application and launches the "idle screen."
-  void GoIdle();
+  void GoIdle(const Error& stop_error = Error::None());
 
   // Populates the given `out` object with the RECEIVER_STATUS fields,
   // reflecting the currently-launched app (if any), and a fake volume level
@@ -173,6 +184,7 @@ class ApplicationAgent final
   DeviceAuthNamespaceHandler auth_handler_;
   VirtualConnectionRouter router_;
   ConnectionNamespaceHandler connection_handler_;
+  HeartbeatNamespaceHandler heartbeat_handler_;
 
   std::map<std::string, raw_ptr<Application>> registered_applications_;
   raw_ptr<Application> idle_screen_app_ = nullptr;
